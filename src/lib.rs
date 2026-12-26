@@ -25,6 +25,14 @@ pub use minimancer_local::{
 #[cfg(feature = "global")]
 pub use minimancer_global as global;
 
+#[cfg(feature = "global")]
+pub use minimancer_global::{
+    CmaEs, CmaEsCheckpoint, CmaEsOptions, DeCheckpoint, DeOptions, DeStrategy,
+    DifferentialEvolution, GlobalLocalPipeline, InitSampling, LocalPolish, Nsga2, Nsga2Checkpoint,
+    Nsga2Options, ParetoIndividual, PipelineResult, constrained_dominates, generate_unit_samples,
+    hypervolume_indicator, non_dominated_indices, r2_indicator,
+};
+
 #[cfg(feature = "bayes")]
 pub use minimancer_bayes as bayes;
 

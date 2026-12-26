@@ -18,10 +18,46 @@ all-features = true
 
 [features]
 default = ["std"]
-alloc = ["minimancer-core/alloc"]
-std = ["alloc", "minimancer-core/std"]
-parallel = ["std", "minimancer-core/parallel"]
-serde = ["minimancer-core/serde"]
+alloc = [
+    "minimancer-core/alloc",
+    "minimancer-local/alloc",
+    "broomstick-core/alloc",
+    "broomstick-stats/alloc",
+    "gemmstone-core/alloc",
+    "gemmstone-matrix/alloc",
+    "gemmstone-dense/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "minimancer-core/std",
+    "minimancer-local/std",
+    "broomstick-core/std",
+    "broomstick-stats/std",
+    "gemmstone-core/std",
+    "gemmstone-matrix/std",
+    "gemmstone-dense/std",
+    "serde?/std",
+]
+parallel = ["std", "minimancer-core/parallel", "dep:cauldrun-core", "dep:cauldrun-scheduler"]
+serde = [
+    "dep:serde",
+    "minimancer-core/serde",
+    "minimancer-local/serde",
+    "broomstick-stats/serde",
+]
 
 [dependencies]
+broomstick-core = { workspace = true, features = ["alloc"] }
+broomstick-stats = { workspace = true, features = ["alloc"] }
+cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
+cauldrun-scheduler = { workspace = true, optional = true }
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-dense = { workspace = true, features = ["alloc"] }
+gemmstone-matrix = { workspace = true, features = ["alloc"] }
 minimancer-core = { workspace = true, features = ["alloc"] }
+minimancer-local = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, optional = true, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+serde_json.workspace = true
