@@ -13,6 +13,15 @@ pub use minimancer_core as core;
 #[cfg(feature = "local")]
 pub use minimancer_local as local;
 
+#[cfg(feature = "local")]
+pub use minimancer_local::{
+    Bobyqa, BobyqaOptions, DerivativeCheckOptions, DerivativeCheckReport, DerivativeChecker,
+    GaussNewtonOptions, GaussNewtonSolver, GaussNewtonWorkspace, LbfgsB, LbfgsBOptions,
+    LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace, NelderMead, NelderMeadOptions,
+    NelderMeadWorkspace, SvdStepInfo, compute_svd_regularized_step,
+    compute_svd_regularized_step_with_workspace,
+};
+
 #[cfg(feature = "global")]
 pub use minimancer_global as global;
 

@@ -1,0 +1,256 @@
+//! Counting-allocator verification guaranteeing `alloc_count == 0` inside warm
+//! iterations of `LmSolver`, `LbfgsB`, `NelderMead`, and SVD Gauss–Newton steps.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use gemmstone_dense::Mat;
+use minimancer_core::{Bounds, LeastSquaresResidual, NoStop, Objective, Result};
+use minimancer_local::{
+    GaussNewtonWorkspace, LbfgsB, LbfgsBOptions, LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace,
+    NelderMead, NelderMeadOptions, NelderMeadWorkspace,
+    compute_svd_regularized_step_with_workspace,
+};
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAlloc;
+
+// SAFETY: Delegates directly to `std::alloc::System` and increments a thread-local
+// allocation counter only when tracking is active on the current test thread.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        TRACKING.with(|t| {
+            if t.get() {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+
+        // SAFETY: Forwarding directly to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding directly to `System::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        TRACKING.with(|t| {
+            if t.get() {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+
+        // SAFETY: Forwarding directly to `System::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn assert_zero_allocs<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    ALLOC_COUNT.with(|c| c.set(0));
+    TRACKING.with(|t| t.set(true));
+
+    let out = f();
+
+    TRACKING.with(|t| t.set(false));
+    let count = ALLOC_COUNT.with(Cell::get);
+
+    assert_eq!(
+        count, 0,
+        "expected 0 warm-loop heap allocations in '{label}', observed {count}"
+    );
+
+    out
+}
+
+struct RosenbrockResidual {
+    n: usize,
+}
+
+impl LeastSquaresResidual for RosenbrockResidual {
+    fn dim(&self) -> usize {
+        self.n
+    }
+
+    fn num_residuals(&self) -> usize {
+        self.n
+    }
+
+    fn eval_residuals(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        for i in (0..self.n).step_by(2) {
+            out[i] = 10.0 * (x[i + 1] - x[i] * x[i]);
+            out[i + 1] = 1.0 - x[i];
+        }
+
+        Ok(())
+    }
+
+    fn has_jacobian(&self) -> bool {
+        true
+    }
+
+    fn eval_jacobian(&self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        out.fill(0.0);
+
+        for i in (0..self.n).step_by(2) {
+            out[i * self.n + i] = -20.0 * x[i];
+            out[i * self.n + (i + 1)] = 10.0;
+            out[(i + 1) * self.n + i] = -1.0;
+        }
+
+        Ok(())
+    }
+}
+
+struct SmoothRosenbrockObj {
+    n: usize,
+    bounds: Option<Bounds>,
+}
+
+impl Objective for SmoothRosenbrockObj {
+    fn dim(&self) -> usize {
+        self.n
+    }
+
+    fn eval(&self, x: &[f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for i in (0..self.n).step_by(2) {
+            let a = x[i + 1] - x[i] * x[i];
+            let b = 1.0 - x[i];
+            s += 100.0 * a * a + b * b;
+        }
+
+        Ok(s)
+    }
+
+    fn has_gradient(&self) -> bool {
+        true
+    }
+
+    fn eval_with_grad(&self, x: &[f64], g: &mut [f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for i in (0..self.n).step_by(2) {
+            let a = x[i + 1] - x[i] * x[i];
+            let b = 1.0 - x[i];
+            s += 100.0 * a * a + b * b;
+            g[i] = -400.0 * x[i] * a - 2.0 * b;
+            g[i + 1] = 200.0 * a;
+        }
+
+        Ok(s)
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        self.bounds.as_ref()
+    }
+}
+
+#[test]
+fn lm_warm_solve_performs_zero_heap_allocations() {
+    let prob = RosenbrockResidual { n: 6 };
+    let solver = LmSolver::new(LmOptions::default());
+    let mut ws = LmWorkspace::new(6, 6).unwrap();
+    let x0 = [-1.2, 1.0, -1.2, 1.0, -1.2, 1.0];
+
+    let summary = assert_zero_allocs("LmSolver::solve_in_place", || {
+        solver
+            .solve_in_place(&prob, &x0, None, &NoStop, &mut ws)
+            .unwrap()
+    });
+
+    assert!(summary.cost < 1e-20, "cost={}", summary.cost);
+    assert!(summary.iterations > 0);
+}
+
+#[test]
+fn lbfgsb_unconstrained_and_bounded_warm_solves_perform_zero_heap_allocations() {
+    let prob_unc = SmoothRosenbrockObj { n: 8, bounds: None };
+    let solver = LbfgsB::new(LbfgsBOptions {
+        memory: 8,
+        max_iterations: 200,
+        grad_tol: 1e-8,
+        ..LbfgsBOptions::default()
+    });
+    let mut ws = LbfgsBWorkspace::new(8, 8).unwrap();
+    let x0 = [-1.2, 1.0, -1.2, 1.0, -1.2, 1.0, -1.2, 1.0];
+
+    let summary_unc = assert_zero_allocs("LbfgsB::solve_in_place (unconstrained)", || {
+        solver
+            .solve_in_place(&prob_unc, &x0, None, &NoStop, &mut ws)
+            .unwrap()
+    });
+
+    assert!(summary_unc.value < 1e-12, "val={}", summary_unc.value);
+    assert!(summary_unc.iterations > 0);
+
+    let bounds = Bounds::new(vec![-2.0; 8], vec![0.8; 8]).unwrap();
+    let prob_bnd = SmoothRosenbrockObj {
+        n: 8,
+        bounds: Some(bounds.clone()),
+    };
+
+    let summary_bnd = assert_zero_allocs("LbfgsB::solve_in_place (box-constrained)", || {
+        solver
+            .solve_in_place(&prob_bnd, &x0, Some(&bounds), &NoStop, &mut ws)
+            .unwrap()
+    });
+
+    assert!(summary_bnd.grad_norm < 1e-6, "gn={}", summary_bnd.grad_norm);
+    assert!(ws.current_x().iter().all(|&xi| (-2.0..=0.8).contains(&xi)));
+}
+
+#[test]
+fn nelder_mead_and_svd_step_perform_zero_heap_allocations() {
+    let prob = SmoothRosenbrockObj { n: 4, bounds: None };
+    let nm = NelderMead::new(NelderMeadOptions {
+        max_iterations: 400,
+        ..NelderMeadOptions::default()
+    });
+    let mut nm_ws = NelderMeadWorkspace::new(4).unwrap();
+    let x0 = [-1.0, 1.0, -1.0, 1.0];
+
+    let nm_sum = assert_zero_allocs("NelderMead::solve_in_place", || {
+        nm.solve_in_place(&prob, &x0, None, &NoStop, &mut nm_ws)
+            .unwrap()
+    });
+
+    assert!(nm_sum.value < 1e-6, "nm_val={}", nm_sum.value);
+
+    let j = Mat::<f64>::from_fn(3, 4, |r, c| match (r, c) {
+        (0, 0) => 2.0,
+        (0, 1) => 2.0,
+        (1, 0) => 0.5,
+        (1, 1) => 0.5,
+        (1, 2) => 3.0,
+        (2, 3) => 1.0e-9,
+        _ => 0.0,
+    });
+    let rhs = [0.16_f64, -0.12, 1.0];
+    let mut gn_ws = GaussNewtonWorkspace::new(4, 3).unwrap();
+    let mut step = [0.0_f64; 4];
+
+    let info = assert_zero_allocs("compute_svd_regularized_step_with_workspace", || {
+        compute_svd_regularized_step_with_workspace(
+            j.view(),
+            &rhs,
+            1e-3,
+            0.08,
+            &mut gn_ws,
+            &mut step,
+        )
+        .unwrap()
+        .unwrap()
+    });
+
+    assert_eq!(info.rank, 2);
+    assert!(step[3].abs() < 1e-12);
+}

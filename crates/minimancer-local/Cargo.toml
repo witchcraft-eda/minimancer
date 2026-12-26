@@ -18,10 +18,38 @@ all-features = true
 
 [features]
 default = ["std"]
-alloc = ["minimancer-core/alloc"]
-std = ["alloc", "minimancer-core/std"]
+alloc = [
+    "minimancer-core/alloc",
+    "broomstick-core/alloc",
+    "broomstick-differentiation/alloc",
+    "broomstick-views/alloc",
+    "gemmstone-core/alloc",
+    "gemmstone-matrix/alloc",
+    "gemmstone-dense/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "minimancer-core/std",
+    "broomstick-core/std",
+    "broomstick-complex/std",
+    "broomstick-differentiation/std",
+    "broomstick-views/std",
+    "gemmstone-core/std",
+    "gemmstone-matrix/std",
+    "gemmstone-dense/std",
+    "serde?/std",
+]
 sparse = ["std"]
-serde = ["minimancer-core/serde"]
+serde = ["dep:serde", "minimancer-core/serde"]
 
 [dependencies]
+broomstick-complex.workspace = true
+broomstick-core = { workspace = true, features = ["alloc"] }
+broomstick-differentiation = { workspace = true, features = ["alloc", "complex"] }
+broomstick-views = { workspace = true, features = ["alloc"] }
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-dense = { workspace = true, features = ["alloc"] }
+gemmstone-matrix = { workspace = true, features = ["alloc"] }
 minimancer-core = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, optional = true, features = ["derive", "alloc"] }

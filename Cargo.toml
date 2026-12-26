@@ -24,10 +24,16 @@ minimancer-core = { path = "crates/minimancer-core", version = "0.1.0", default-
 minimancer-local = { path = "crates/minimancer-local", version = "0.1.0", default-features = false }
 minimancer-global = { path = "crates/minimancer-global", version = "0.1.0", default-features = false }
 minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.1.0", default-features = false }
+broomstick-complex = { version = "0.5.0", default-features = false }
 broomstick-core = { version = "0.5.0", default-features = false }
+broomstick-differentiation = { version = "0.5.0", default-features = false }
 broomstick-stats = { version = "0.5.0", default-features = false }
+broomstick-views = { version = "0.5.0", default-features = false }
 cauldrun-core = { version = "0.3.0", default-features = false }
 cauldrun-scheduler = "0.3.0"
+gemmstone-core = { version = "0.3.0", default-features = false }
+gemmstone-dense = { version = "0.3.0", default-features = false }
+gemmstone-matrix = { version = "0.3.0", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = "1"
 thiserror = { version = "2", default-features = false }
