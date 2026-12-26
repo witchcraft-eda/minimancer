@@ -1,16 +1,20 @@
 //! Canonical JSON performance scorecard generator for `minimancer` tier-1
-//! solver workloads (matching `witchcraft_performance_optimization_plan.md`).
+//! solver workloads (Phase 1 & Phase 2).
 //!
 //! Run with:
-//! `cargo run --release --all-features --example scorecard`
+//! `cargo run --release --example scorecard`
 
 use std::time::Instant;
 
 use minimancer::{
-    ActiveHighSigmaEstimator, AskTellSolver, Bounds, ConstrainedProblem, DeOptions, DeStrategy,
-    DesignSpace, DifferentialEvolution, EvalBudget, HighSigmaMethod, HighSigmaOptions,
-    InteriorPointOptions, InteriorPointSolver, LbfgsB, LbfgsBOptions, LmOptions, LmSolver, NoStop,
-    Objective, Result, SparseConstrainedProblem, SparseEntry, TrialEvaluation, run_ask_tell_sync,
+    ActiveHighSigmaEstimator, AskTellSolver, BackfitOptions, BackfitSampler, BayesianBackfitter,
+    Bounds, CertifiedGlobalMinimizer, CertifiedGlobalOptions, ConstrainedProblem, CounterRng,
+    DeOptions, DeStrategy, DesignSpace, DifferentialEvolution, EvalBudget, FnRobustObjective,
+    GpKernel, HighSigmaMethod, HighSigmaOptions, InteriorPointOptions, InteriorPointSolver,
+    Interval, LbfgsB, LbfgsBOptions, LmOptions, LmSolver, LogPosterior, MassMatrixAdaptation,
+    MultiTaylorModel, NoStop, NystromGp, NystromGpOptions, NystromSketchKind, NystromSolveMode,
+    Objective, Result, RobustMinimaxOptions, RobustMinimaxSolver, SparseConstrainedProblem,
+    SparseEntry, TrialEvaluation, run_ask_tell_sync,
 };
 
 struct Rosenbrock20;
@@ -260,6 +264,30 @@ impl ConstrainedProblem for Hs71 {
     }
 }
 
+struct Correlated3dPosterior;
+
+impl LogPosterior for Correlated3dPosterior {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn log_prob_and_grad(&self, theta: &[f64], g: &mut [f64]) -> Result<f64> {
+        let d0 = theta[0] - 1.0;
+        let d1 = theta[1] + 2.0;
+        let d2 = theta[2] - 0.5;
+
+        let p0 = 4.0 * d0 - d1;
+        let p1 = -d0 + 3.0 * d1 - 0.5 * d2;
+        let p2 = -0.5 * d1 + 2.0 * d2;
+
+        g[0] = -p0;
+        g[1] = -p1;
+        g[2] = -p2;
+
+        Ok(-0.5 * (d0 * p0 + d1 * p1 + d2 * p2))
+    }
+}
+
 fn main() {
     // 1. L-BFGS-B 20-D Rosenbrock
     let lbfgs = LbfgsB::new(LbfgsBOptions::default());
@@ -326,10 +354,153 @@ fn main() {
         .unwrap();
     let ak_ss_5sigma_ms = t3.elapsed().as_secs_f64() * 1e3;
 
+    // 6. Certified Global Branch-and-Bound (Six-Hump Camel, Krawczyk)
+    let cert = CertifiedGlobalMinimizer::new(
+        CertifiedGlobalOptions::default().with_tolerances(1e-7, 1e-6),
+    );
+    let camel_dom = [
+        Interval::from_bounds(-2.0, 2.0).unwrap(),
+        Interval::from_bounds(-1.0, 1.0).unwrap(),
+    ];
+    let t4 = Instant::now();
+    let r_cert = cert
+        .minimize_krawczyk(
+            camel_dom,
+            EvalBudget::default(),
+            &NoStop,
+            |x: &[MultiTaylorModel<f64, 2, 2>; 2]| {
+                let x1_2 = x[0].square();
+                let x1_4 = x1_2.square();
+                let x2_2 = x[1].square();
+                let c4 = MultiTaylorModel::constant(4.0)?;
+                let c21 = MultiTaylorModel::constant(2.1)?;
+                let c3_inv = MultiTaylorModel::constant(1.0 / 3.0)?;
+                let c_neg4 = MultiTaylorModel::constant(-4.0)?;
+                let t1 = &((&c4 - &(&c21 * &x1_2)) + (&c3_inv * &x1_4)) * &x1_2;
+                let t2 = &x[0] * &x[1];
+                let t3 = &(&c_neg4 + &(&c4 * &x2_2)) * &x2_2;
+                Ok((&t1 + &t2) + t3)
+            },
+            |b| {
+                let x1 = b[0];
+                let x2 = b[1];
+                let x1_2 = x1.square();
+                let x1_3 = x1_2 * x1;
+                let x1_5 = x1_3 * x1_2;
+                let x2_3 = x2.square() * x2;
+                [
+                    Interval::point(8.0).unwrap() * x1 - Interval::point(8.4).unwrap() * x1_3
+                        + Interval::point(2.0).unwrap() * x1_5
+                        + x2,
+                    x1 - Interval::point(8.0).unwrap() * x2 + Interval::point(16.0).unwrap() * x2_3,
+                ]
+            },
+            |b| {
+                let x1_2 = b[0].square();
+                let x1_4 = x1_2.square();
+                let x2_2 = b[1].square();
+                [
+                    [
+                        Interval::point(8.0).unwrap() - Interval::point(25.2).unwrap() * x1_2
+                            + Interval::point(10.0).unwrap() * x1_4,
+                        Interval::ONE,
+                    ],
+                    [
+                        Interval::ONE,
+                        -Interval::point(8.0).unwrap() + Interval::point(48.0).unwrap() * x2_2,
+                    ],
+                ]
+            },
+        )
+        .unwrap();
+    let cert_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+    // 7. Continuous-Box Robust Minimax (hidden interior worst-case corner)
+    let minimax_prob = FnRobustObjective::new(
+        Bounds::new(vec![-2.0, -2.0], vec![2.0, 2.0]).unwrap(),
+        Bounds::new(vec![-1.0, -1.0, -1.0], vec![1.0, 1.0, 1.0]).unwrap(),
+        |x, t| {
+            let r2 = (t[0] - 0.1).powi(2) + (t[1] + 0.2).powi(2) + (t[2] - 0.25).powi(2);
+            let amp = 0.6 + (x[0] - 0.8).powi(2) + (x[1] + 0.6).powi(2);
+            Ok(amp * (-8.0 * r2).exp()
+                + 0.25 * (x[0] + 0.3 * t[0]).powi(2)
+                + 0.25 * (x[1] - 0.3 * t[1]).powi(2))
+        },
+    );
+    let minimax = RobustMinimaxSolver::new(RobustMinimaxOptions {
+        max_outer_iters: 15,
+        spec_limit: Some(1.5),
+        seed: 7,
+        ..RobustMinimaxOptions::default()
+    });
+    let t5 = Instant::now();
+    let r_mm = minimax.solve(&minimax_prob, &[0.0, 0.0], &NoStop).unwrap();
+    let minimax_ms = t5.elapsed().as_secs_f64() * 1e3;
+
+    // 8. Bayesian NUTS Back-Fitting (4 chains x 500 draws, 3-D correlated posterior)
+    let bf = BayesianBackfitter::new(BackfitOptions {
+        num_chains: 4,
+        num_warmup: 300,
+        num_samples: 500,
+        sampler: BackfitSampler::Nuts,
+        mass_matrix_adaptation: MassMatrixAdaptation::Dense,
+        seed: 55,
+        ..BackfitOptions::default()
+    });
+    let t6 = Instant::now();
+    let r_bf = bf
+        .fit(&Correlated3dPosterior, &[-1.0, 1.0, -1.0], &NoStop)
+        .unwrap();
+    let nuts_ms = t6.elapsed().as_secs_f64() * 1e3;
+
+    // 9. Large-N Nyström GP (N = 10,000, d = 4)
+    let mut rng = CounterRng::new(1234);
+    let pts_10k: Vec<[f64; 4]> = (0..10_000)
+        .map(|_| {
+            [
+                rng.next_f64(),
+                rng.next_f64(),
+                rng.next_f64(),
+                rng.next_f64(),
+            ]
+        })
+        .collect();
+    let pt_refs_10k: Vec<&[f64]> = pts_10k.iter().map(<[f64; 4]>::as_slice).collect();
+    let vals_10k: Vec<f64> = pts_10k
+        .iter()
+        .map(|p| {
+            (0.5 * p[0]).sin()
+                + (1.0 * p[1]).sin()
+                + 0.35 * (p[2] - 0.5).powi(2)
+                + 0.35 * (p[3] - 0.5).powi(2)
+        })
+        .collect();
+    let t7 = Instant::now();
+    let nys = NystromGp::fit(
+        &pt_refs_10k,
+        &vals_10k,
+        GpKernel::Matern52 {
+            length_scale: 0.6,
+            variance: 1.0,
+        },
+        1e-2,
+        NystromGpOptions {
+            initial_rank: 96,
+            max_rank: 96,
+            adaptive_rank_doubling: false,
+            sketch_kind: NystromSketchKind::InducingLandmarks,
+            solve_mode: NystromSolveMode::Woodbury,
+            seed: 7,
+            ..NystromGpOptions::default()
+        },
+    )
+    .unwrap();
+    let nys_10k_ms = t7.elapsed().as_secs_f64() * 1e3;
+
     let _ = Hs71;
 
     println!(
-        "{{\n  \"crate\": \"minimancer\",\n  \"version\": \"0.1.0\",\n  \"cpu_arch\": \"{}\",\n  \"os\": \"{}\",\n  \"workloads\": {{\n    \"lbfgsb_rosenbrock_20d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"iters\": {} }},\n    \"shade_sphere_10d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"evals\": {} }},\n    \"sparse_ipopt_5000v\": {{ \"wall_ms\": {:.3}, \"kkt\": {:.3e}, \"iters\": {} }},\n    \"ak_ss_5sigma_multimodal\": {{ \"wall_ms\": {:.3}, \"pf\": {:.3e}, \"sigma\": {:.3}, \"exact_evals\": {} }}\n  }}\n}}",
+        "{{\n  \"crate\": \"minimancer\",\n  \"version\": \"0.1.0\",\n  \"cpu_arch\": \"{}\",\n  \"os\": \"{}\",\n  \"workloads\": {{\n    \"lbfgsb_rosenbrock_20d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"iters\": {} }},\n    \"shade_sphere_10d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"evals\": {} }},\n    \"sparse_ipopt_5000v\": {{ \"wall_ms\": {:.3}, \"kkt\": {:.3e}, \"iters\": {} }},\n    \"ak_ss_5sigma_multimodal\": {{ \"wall_ms\": {:.3}, \"pf\": {:.3e}, \"sigma\": {:.3}, \"exact_evals\": {} }},\n    \"certified_six_hump_camel\": {{ \"wall_ms\": {:.3}, \"enclosure_width\": {:.3e}, \"boxes\": {} }},\n    \"robust_minimax_interior_3d\": {{ \"wall_ms\": {:.3}, \"worst_value\": {:.3}, \"interior_gap\": {:.3}, \"cpk\": {:.2} }},\n    \"nuts_backfit_4x500_3d\": {{ \"wall_ms\": {:.3}, \"max_split_rhat\": {:.4}, \"min_ess\": {:.0}, \"divergences\": {} }},\n    \"nystrom_gp_10000x4\": {{ \"wall_ms\": {:.3}, \"rank\": {} }}\n  }}\n}}",
         std::env::consts::ARCH,
         std::env::consts::OS,
         lbfgs_ms,
@@ -345,5 +516,18 @@ fn main() {
         r_hs.failure_prob,
         r_hs.equivalent_sigma,
         r_hs.exact_evaluations,
+        cert_ms,
+        r_cert.enclosure_width(),
+        r_cert.boxes_evaluated,
+        minimax_ms,
+        r_mm.worst_value,
+        r_mm.interior_gap,
+        r_mm.estimated_cpk.unwrap_or(0.0),
+        nuts_ms,
+        r_bf.max_split_rhat,
+        r_bf.min_ess,
+        r_bf.total_divergences,
+        nys_10k_ms,
+        nys.rank(),
     );
 }

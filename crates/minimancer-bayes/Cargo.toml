@@ -34,7 +34,12 @@ std = [
     "broomstick-stats/std",
     "serde?/std",
 ]
-parallel = ["std", "minimancer-core/parallel", "dep:cauldrun-scheduler"]
+parallel = [
+    "std",
+    "minimancer-core/parallel",
+    "dep:cauldrun-core",
+    "dep:cauldrun-scheduler",
+]
 serde = [
     "dep:serde",
     "minimancer-core/serde",
@@ -47,6 +52,7 @@ serde = [
 broomstick-core = { workspace = true, features = ["alloc"] }
 broomstick-interpolation.workspace = true
 broomstick-stats = { workspace = true, features = ["alloc"] }
+cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
 cauldrun-scheduler = { workspace = true, optional = true }
 minimancer-core = { workspace = true, features = ["alloc"] }
 minimancer-local = { workspace = true, features = ["alloc"] }

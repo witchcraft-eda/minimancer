@@ -41,17 +41,30 @@ pub use minimancer_global::{
     r2_indicator, split_rhat,
 };
 
+#[cfg(feature = "cluster")]
+pub mod distributed;
+
+#[cfg(feature = "cluster")]
+pub use distributed::{
+    CasMemoCache, ClusterBackend, DistributedAskTellDriver, DistributedCheckpointBundle,
+    DistributedOptions, DistributedRunReport, DistributedStats, compute_candidate_cas_key,
+    make_candidate_worker_handler,
+};
+
 #[cfg(feature = "bayes")]
 pub use minimancer_bayes as bayes;
 
 #[cfg(feature = "bayes")]
 pub use minimancer_bayes::{
-    AcquisitionKind, AcquisitionOptOptions, ActiveHighSigmaEstimator, BayesianOptimizer,
-    BoCheckpoint, BoOptions, FailureSample, HighSigmaCheckpoint, HighSigmaMethod, HighSigmaOptions,
+    AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, ActiveHighSigmaEstimator,
+    BayesianOptimizer, BoCheckpoint, BoOptions, FailureSample, GpFitOptions, GpGradPrediction,
+    GpKernel, GpPrediction, HighSigmaCheckpoint, HighSigmaMethod, HighSigmaOptions,
     HighSigmaReport, HighSigmaScreenWorkspace, IncrementalCholesky, IncrementalGek, IncrementalGp,
     MfBoCheckpoint, MoboCheckpoint, MoboOptions, MultiFidelityBayesianOptimizer,
-    MultiFidelityBoOptions, MultiObjectiveBayesianOptimizer, OffenderRank, StreamingScreenSummary,
-    SurrogateModel, SurrogateWorkspace, TurboOptions, screen_gp_pool_with_workspace,
+    MultiFidelityBoOptions, MultiObjectiveBayesianOptimizer, NystromFitReport, NystromGp,
+    NystromGpOptions, NystromPcgWorkspace, NystromSketchKind, NystromSolveMode, OffenderRank,
+    StreamingScreenSummary, SurrogateModel, SurrogateWorkspace, TurboOptions,
+    maximize_acquisition_with_workspace, screen_gp_pool_with_workspace,
 };
 
 pub use minimancer_core::{

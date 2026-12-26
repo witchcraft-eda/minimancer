@@ -1,0 +1,41 @@
+[package]
+name = "minimancer-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+minimancer = { path = "..", features = ["std", "local", "global", "bayes", "sparse", "serde"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bin]]
+name = "design_space"
+path = "fuzz_targets/design_space.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint_deser"
+path = "fuzz_targets/checkpoint_deser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certified_global"
+path = "fuzz_targets/certified_global.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "constrained_solvers"
+path = "fuzz_targets/constrained_solvers.rs"
+test = false
+doc = false
+bench = false

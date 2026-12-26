@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/*"]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -31,6 +32,7 @@ broomstick-interpolation = { version = "0.5.0", default-features = false }
 broomstick-interval = { version = "0.5.0", default-features = false }
 broomstick-stats = { version = "0.5.0", default-features = false }
 broomstick-views = { version = "0.5.0", default-features = false }
+cauldrun-cluster = "0.3.0"
 cauldrun-core = { version = "0.3.0", default-features = false }
 cauldrun-scheduler = "0.3.0"
 gemmstone-core = { version = "0.4.0", default-features = false }
@@ -50,7 +52,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
-exclude = [".github/*", "scripts/*"]
+exclude = [".github/*", "scripts/*", "fuzz/*"]
 keywords = ["optimization", "bayesian", "sqp", "interior-point", "no-std"]
 description = "Pure-Rust nonlinear, constrained SQP/interior-point, gradient-enhanced Bayesian, evolutionary, and active-learning high-sigma optimization"
 
@@ -91,13 +93,28 @@ serde = [
     "minimancer-global?/serde",
     "minimancer-bayes?/serde",
 ]
-full = ["std", "local", "global", "bayes", "sparse", "parallel", "serde"]
+cluster = [
+    "std",
+    "serde",
+    "parallel",
+    "dep:cauldrun-cluster",
+    "dep:cauldrun-core",
+    "dep:cauldrun-scheduler",
+    "dep:serde",
+    "dep:serde_json",
+]
+full = ["std", "local", "global", "bayes", "sparse", "parallel", "serde", "cluster"]
 
 [dependencies]
+cauldrun-cluster = { workspace = true, optional = true }
+cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
+cauldrun-scheduler = { workspace = true, optional = true }
 minimancer-core = { workspace = true, features = ["alloc"] }
 minimancer-local = { workspace = true, optional = true }
 minimancer-global = { workspace = true, optional = true }
 minimancer-bayes = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive", "std"] }
+serde_json = { workspace = true, optional = true }
 
 [[example]]
 name = "scorecard"

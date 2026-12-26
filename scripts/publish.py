@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -190,7 +191,11 @@ def release(*, publish, resume):
     check_workspace([pkg["name"] for pkg in metadata["packages"]])
 
     try:
-        cargo(*args)
+        if not publish:
+            with tempfile.TemporaryDirectory(prefix="minimancer-publish-dry-run-") as tmpdir:
+                cargo(*args, "--target-dir", tmpdir)
+        else:
+            cargo(*args)
     except (subprocess.CalledProcessError, KeyboardInterrupt):
         if publish:
             print(

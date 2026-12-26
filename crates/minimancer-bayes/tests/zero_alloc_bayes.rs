@@ -10,7 +10,8 @@ use broomstick_stats::acquisition::ActiveLearningCriterion;
 use broomstick_stats::qmc::OwenSobol;
 use minimancer_bayes::{
     AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, HighSigmaScreenWorkspace,
-    IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace,
+    IncrementalCholesky, IncrementalGek, IncrementalGp, NystromGp, NystromGpOptions,
+    NystromPcgWorkspace, NystromSketchKind, NystromSolveMode, SurrogateModel, SurrogateWorkspace,
     maximize_acquisition_with_workspace, screen_gp_pool_with_workspace,
 };
 use minimancer_core::Bounds;
@@ -204,4 +205,38 @@ fn incremental_cholesky_and_surrogate_hot_loops_perform_zero_heap_allocations() 
     });
 
     assert_eq!(summary.screened, 100_000);
+
+    // Zero-allocation Nyström PCG solve + fused apply_trans posterior prediction!
+    let nystrom = NystromGp::fit(
+        &pt_refs,
+        &vals,
+        GpKernel::Matern52 {
+            length_scale: 0.4,
+            variance: 1.0,
+        },
+        1e-3,
+        NystromGpOptions {
+            initial_rank: 8,
+            max_rank: 8,
+            adaptive_rank_doubling: false,
+            sketch_kind: NystromSketchKind::Randomized,
+            solve_mode: NystromSolveMode::Pcg,
+            ..NystromGpOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut nys_ws = NystromPcgWorkspace::with_capacity(nystrom.len(), nystrom.rank());
+    let mut sol_alpha = vec![0.0_f64; nystrom.len()];
+
+    let (pcg_iters, rel_res, nys_pred) =
+        assert_zero_allocs("NystromGp PCG solve + fused predict", || {
+            let (it, rr) = nystrom
+                .solve_pcg_with_workspace(&vals, &mut sol_alpha, 1e-6, 40, &mut nys_ws)
+                .unwrap();
+            let pred = nystrom.predict_with_workspace(&q, &mut nys_ws).unwrap();
+            (it, rr, pred)
+        });
+
+    assert!(pcg_iters <= 40 && rel_res <= 1e-5 && nys_pred.mean.is_finite());
 }
