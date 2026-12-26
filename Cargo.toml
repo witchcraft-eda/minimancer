@@ -1,0 +1,91 @@
+[workspace]
+members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/witchcraft-eda/minimancer"
+categories = ["mathematics", "science", "algorithms"]
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+missing_errors_doc = "deny"
+items_after_statements = "warn"
+needless_bool = "warn"
+
+[workspace.dependencies]
+minimancer-core = { path = "crates/minimancer-core", version = "0.1.0", default-features = false }
+minimancer-local = { path = "crates/minimancer-local", version = "0.1.0", default-features = false }
+minimancer-global = { path = "crates/minimancer-global", version = "0.1.0", default-features = false }
+minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.1.0", default-features = false }
+broomstick-core = { version = "0.5.0", default-features = false }
+broomstick-stats = { version = "0.5.0", default-features = false }
+cauldrun-core = { version = "0.3.0", default-features = false }
+cauldrun-scheduler = "0.3.0"
+serde = { version = "1", default-features = false }
+serde_json = "1"
+thiserror = { version = "2", default-features = false }
+
+[package]
+name = "minimancer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+exclude = [".github/*", "scripts/*"]
+keywords = ["optimization", "bayesian", "sqp", "interior-point", "no-std"]
+description = "Pure-Rust nonlinear, constrained SQP/interior-point, gradient-enhanced Bayesian, evolutionary, and active-learning high-sigma optimization"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std", "local", "global", "bayes", "parallel", "sparse"]
+alloc = [
+    "minimancer-core/alloc",
+    "minimancer-local?/alloc",
+    "minimancer-global?/alloc",
+    "minimancer-bayes?/alloc",
+]
+std = [
+    "alloc",
+    "minimancer-core/std",
+    "minimancer-local?/std",
+    "minimancer-global?/std",
+    "minimancer-bayes?/std",
+]
+local = ["alloc", "dep:minimancer-local"]
+global = ["alloc", "local", "dep:minimancer-global"]
+bayes = ["alloc", "local", "dep:minimancer-bayes"]
+sparse = ["std", "local", "minimancer-local?/sparse"]
+parallel = [
+    "std",
+    "minimancer-core/parallel",
+    "minimancer-global?/parallel",
+    "minimancer-bayes?/parallel",
+]
+serde = [
+    "minimancer-core/serde",
+    "minimancer-local?/serde",
+    "minimancer-global?/serde",
+    "minimancer-bayes?/serde",
+]
+full = ["std", "local", "global", "bayes", "sparse", "parallel", "serde"]
+
+[dependencies]
+minimancer-core = { workspace = true, features = ["alloc"] }
+minimancer-local = { workspace = true, optional = true }
+minimancer-global = { workspace = true, optional = true }
+minimancer-bayes = { workspace = true, optional = true }

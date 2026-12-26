@@ -1,0 +1,27 @@
+[package]
+name = "minimancer-global"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["optimization", "differential-evolution", "cma-es", "nsga2", "pareto"]
+description = "Parallel evolutionary (DE/SHADE/L-SHADE), active CMA-ES, constrained NSGA-II Pareto, and hybrid global-local optimizers"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+alloc = ["minimancer-core/alloc"]
+std = ["alloc", "minimancer-core/std"]
+parallel = ["std", "minimancer-core/parallel"]
+serde = ["minimancer-core/serde"]
+
+[dependencies]
+minimancer-core = { workspace = true, features = ["alloc"] }

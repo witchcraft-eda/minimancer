@@ -1,0 +1,27 @@
+[package]
+name = "minimancer-bayes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["bayesian-optimization", "kriging", "gek", "high-sigma", "ak-mcs"]
+description = "Multi-fidelity gradient-enhanced Bayesian optimization (GEK/MF-GEK/qNEHVI/TuRBO) and Solido-class active-learning high-sigma estimation"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+alloc = ["minimancer-core/alloc"]
+std = ["alloc", "minimancer-core/std"]
+parallel = ["std", "minimancer-core/parallel"]
+serde = ["minimancer-core/serde"]
+
+[dependencies]
+minimancer-core = { workspace = true, features = ["alloc"] }

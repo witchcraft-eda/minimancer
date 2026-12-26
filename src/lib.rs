@@ -1,0 +1,30 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![doc = include_str!("../README.md")]
+
+extern crate alloc;
+
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
+
+pub use minimancer_core as core;
+
+#[cfg(feature = "local")]
+pub use minimancer_local as local;
+
+#[cfg(feature = "global")]
+pub use minimancer_global as global;
+
+#[cfg(feature = "bayes")]
+pub use minimancer_bayes as bayes;
+
+pub use minimancer_core::{
+    AskTellSolver, AtomicStop, BestSolution, Bounds, Candidate, ConstrainedProblem, CounterRng,
+    DesignSpace, Error, EvalBudget, FnGradObjective, FnObjective, LeastSquaresResidual,
+    MultiFidelityObjective, MultiObjective, NoStop, Objective, OptimizationResult, Result,
+    SparseConstrainedProblem, SparseEntry, StopSignal, TerminationReason, TrialEvaluation,
+    TrialStatus, VariableKind, VariableSpec, run_ask_tell_sync,
+};
+#[cfg(feature = "parallel")]
+pub use minimancer_core::{CauldrunControl, run_ask_tell_parallel};

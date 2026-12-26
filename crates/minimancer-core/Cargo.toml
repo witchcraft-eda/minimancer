@@ -1,0 +1,45 @@
+[package]
+name = "minimancer-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["optimization", "design-space", "ask-tell", "no-std"]
+description = "Core problem traits, mixed variable domains, deterministic RNG, and Ask/Tell batch optimization protocols"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+alloc = [
+    "broomstick-core/alloc",
+    "broomstick-stats/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "broomstick-core/std",
+    "broomstick-stats/std",
+    "thiserror/std",
+    "serde?/std",
+]
+parallel = ["std", "dep:cauldrun-core", "dep:cauldrun-scheduler"]
+serde = ["dep:serde", "broomstick-core/serde", "broomstick-stats/serde"]
+
+[dependencies]
+broomstick-core = { workspace = true, features = ["alloc"] }
+broomstick-stats = { workspace = true, features = ["alloc"] }
+cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
+cauldrun-scheduler = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive", "alloc"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "minimancer-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["optimization", "l-bfgs-b", "levenberg-marquardt", "sqp", "interior-point"]
+description = "Zero-allocation nonlinear local, box-constrained, derivative-free, trust-region SQP, and sparse primal-dual interior-point optimizers"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+alloc = ["minimancer-core/alloc"]
+std = ["alloc", "minimancer-core/std"]
+sparse = ["std"]
+serde = ["minimancer-core/serde"]
+
+[dependencies]
+minimancer-core = { workspace = true, features = ["alloc"] }
