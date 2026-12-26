@@ -160,6 +160,37 @@ pub fn compute_svd_regularized_step(
     Ok(info.map(|meta| (step, meta)))
 }
 
+/// Slice-based version of [`compute_svd_regularized_step`] taking a row-major
+/// `m × n` Jacobian slice (`len == m * n`) without exposing matrix backend types
+/// across crate boundaries.
+///
+/// # Errors
+///
+/// Rejects empty dimensions, mismatched slice lengths, invalid `trust_radius`, or
+/// SVD failure.
+pub fn compute_svd_regularized_step_slice(
+    m: usize,
+    n: usize,
+    jacobian_row_major: &[f64],
+    rhs: &[f64],
+    rtol: f64,
+    trust_radius: f64,
+) -> Result<Option<(Vec<f64>, SvdStepInfo)>> {
+    if m == 0 || n == 0 {
+        return Err(Error::InvalidParameter("jacobian must be non-empty"));
+    }
+
+    if jacobian_row_major.len() != m * n {
+        return Err(Error::DimensionMismatch {
+            expected: m * n,
+            actual: jacobian_row_major.len(),
+        });
+    }
+
+    let jac = Mat::<f64>::from_fn(m, n, |r, c| jacobian_row_major[r * n + c]);
+    compute_svd_regularized_step(jac.view(), rhs, rtol, trust_radius)
+}
+
 /// Zero-allocation variant of [`compute_svd_regularized_step`] reusing `ws` and
 /// writing the clamped minimum-norm step into `step_out`.
 ///

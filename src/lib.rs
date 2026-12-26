@@ -15,10 +15,12 @@ pub use minimancer_local as local;
 
 #[cfg(feature = "local")]
 pub use minimancer_local::{
-    Bobyqa, BobyqaOptions, DerivativeCheckOptions, DerivativeCheckReport, DerivativeChecker,
-    GaussNewtonOptions, GaussNewtonSolver, GaussNewtonWorkspace, LbfgsB, LbfgsBOptions,
+    Bobyqa, BobyqaOptions, ConstrainedResult, DerivativeCheckOptions, DerivativeCheckReport,
+    DerivativeChecker, GaussNewtonOptions, GaussNewtonSolver, GaussNewtonWorkspace,
+    HessianApproximation, InteriorPointOptions, InteriorPointSolver, LbfgsB, LbfgsBOptions,
     LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace, NelderMead, NelderMeadOptions,
-    NelderMeadWorkspace, SvdStepInfo, compute_svd_regularized_step,
+    NelderMeadWorkspace, SparseKktWorkspace, SqpOptions, SqpSolver, SvdStepInfo,
+    compute_svd_regularized_step, compute_svd_regularized_step_slice,
     compute_svd_regularized_step_with_workspace,
 };
 

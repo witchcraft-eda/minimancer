@@ -40,7 +40,7 @@ std = [
     "gemmstone-dense/std",
     "serde?/std",
 ]
-sparse = ["std"]
+sparse = ["std", "dep:gemmstone-sparse"]
 serde = ["dep:serde", "minimancer-core/serde"]
 
 [dependencies]
@@ -51,5 +51,6 @@ broomstick-views = { workspace = true, features = ["alloc"] }
 gemmstone-core = { workspace = true, features = ["alloc"] }
 gemmstone-dense = { workspace = true, features = ["alloc"] }
 gemmstone-matrix = { workspace = true, features = ["alloc"] }
+gemmstone-sparse = { workspace = true, optional = true }
 minimancer-core = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, optional = true, features = ["derive", "alloc"] }

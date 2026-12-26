@@ -136,8 +136,8 @@ def check_workspace(package_names):
     fmt_args = ["fmt", "--all", "--check"]
     cargo(*fmt_args)
     cargo("clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
-    cargo("test", "--workspace")
-    cargo("test", "--workspace", "--all-features")
+    cargo("test", "--workspace", "--release")
+    cargo("test", "--workspace", "--release", "--all-features")
     cargo(
         "check",
         "--target",

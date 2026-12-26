@@ -254,3 +254,75 @@ fn nelder_mead_and_svd_step_perform_zero_heap_allocations() {
     assert_eq!(info.rank, 2);
     assert!(step[3].abs() < 1e-12);
 }
+
+#[cfg(feature = "sparse")]
+#[test]
+fn sparse_kkt_refactor_and_solve_perform_zero_heap_allocations() {
+    use minimancer_core::SparseEntry;
+    use minimancer_local::SparseKktWorkspace;
+
+    let n = 64_usize;
+    let m_h = 32_usize;
+    let m_g = 16_usize;
+    let m = m_h + m_g;
+
+    let mut hess_pat = Vec::with_capacity(2 * n - 1);
+
+    for i in 0..n {
+        hess_pat.push(SparseEntry::new(i, i));
+
+        if i > 0 {
+            hess_pat.push(SparseEntry::new(i, i - 1));
+        }
+    }
+
+    let mut jac_pat = Vec::with_capacity(2 * m);
+
+    for k in 0..m_h {
+        jac_pat.push(SparseEntry::new(k, 2 * k));
+        jac_pat.push(SparseEntry::new(k, 2 * k + 1));
+    }
+
+    for j in 0..m_g {
+        jac_pat.push(SparseEntry::new(m_h + j, 4 * j));
+        jac_pat.push(SparseEntry::new(m_h + j, 4 * j + 1));
+    }
+
+    let mut ws = SparseKktWorkspace::analyze(n, m_h, m_g, &hess_pat, &jac_pat).unwrap();
+
+    let hess_vals: Vec<f64> = hess_pat
+        .iter()
+        .map(|e| if e.row == e.col { 2.5 } else { -0.2 })
+        .collect();
+    let jac_vals = vec![1.0_f64; jac_pat.len()];
+    let primal_diag = vec![0.5_f64; n];
+    let dual_diag: Vec<f64> = (0..m).map(|i| if i < m_h { 0.0 } else { 0.25 }).collect();
+    let mut rhs = vec![1.0_f64; n + m];
+
+    let inertia = assert_zero_allocs(
+        "SparseKktWorkspace::factor_and_solve (5 warm rounds)",
+        || {
+            let mut last = (0, 0, 0);
+
+            for _ in 0..5 {
+                rhs.fill(1.0);
+                last = ws
+                    .factor_and_solve(
+                        &hess_vals,
+                        &jac_vals,
+                        &primal_diag,
+                        &dual_diag,
+                        0.0,
+                        0.0,
+                        &mut rhs,
+                    )
+                    .unwrap();
+            }
+
+            last
+        },
+    );
+
+    assert_eq!(inertia, (n, m, 0));
+    assert!(rhs.iter().all(|v| v.is_finite()));
+}
