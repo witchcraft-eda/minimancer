@@ -10,6 +10,10 @@
 //! synchronous execution, transport-agnostic [`AskTellSolver`] batches, and
 //! parallel `cauldrun::WorkScheduler` evaluation under the `parallel` feature.
 
+mod pareto;
+mod screening;
+mod subset;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -18,12 +22,9 @@ use broomstick_core::special::{normal_cdf, normal_inv_cdf};
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use broomstick_interpolation::{GpFitOptions, GpKernel};
-use broomstick_stats::acquisition::{
-    ActiveLearningCriterion, ak_mcs_status, bichon_eff_scaled, select_ak_mcs_batch,
-};
+use broomstick_stats::acquisition::{ActiveLearningCriterion, select_ak_mcs_batch};
 use broomstick_stats::confidence::{ConfidenceInterval, clopper_pearson};
-use broomstick_stats::qmc::{MAX_SOBOL_DIM, OwenSobol, Sobol};
-use broomstick_stats::sensitivity::{sobol_indices_from_samples, src_coefficients};
+use broomstick_stats::qmc::{MAX_SOBOL_DIM, OwenSobol};
 use minimancer_core::{
     AskTellSolver, BestSolution, Candidate, CounterRng, Error, EvalBudget, Result, StopSignal,
     TerminationReason, TrialEvaluation, TrialStatus, run_ask_tell_sync,
@@ -36,6 +37,16 @@ use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateW
 use cauldrun_scheduler::{JobPriority, WorkScheduler};
 #[cfg(feature = "parallel")]
 use minimancer_core::run_ask_tell_parallel;
+
+pub use self::screening::{
+    HighSigmaScreenWorkspace, StreamingScreenSummary, screen_gp_pool_with_workspace,
+};
+
+pub(crate) use self::screening::fast_normal_inv_cdf;
+
+use self::pareto::{compute_cpk, compute_sobol_src_pareto, generate_initial_gaussian_doe, l2_norm};
+use self::screening::extract_worst_from_ws;
+use self::subset::SubsetState;
 
 /// High-sigma active-learning estimation strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,337 +220,17 @@ pub struct HighSigmaReport {
     pub src_r_squared: f64,
 }
 
-/// Reusable zero-allocation scratch workspace for streaming million-point
-/// surrogate screening via [`screen_gp_pool_with_workspace`].
 #[derive(Clone, Debug)]
-pub struct HighSigmaScreenWorkspace {
-    dim: usize,
-    keep_boundary: usize,
-    keep_worst: usize,
-    surrogate_ws: SurrogateWorkspace,
-    u_buf: Vec<f64>,
-    qmc_buf: Vec<f64>,
-    boundary_coords: Vec<f64>,
-    boundary_scores: Vec<f64>,
-    boundary_means: Vec<f64>,
-    boundary_stds: Vec<f64>,
-    boundary_len: usize,
-    worst_coords: Vec<f64>,
-    worst_vals: Vec<f64>,
-    worst_len: usize,
-}
-
-impl HighSigmaScreenWorkspace {
-    /// Pre-allocate scratch buffers for streaming GP screening in `dim` dimensions
-    /// against a surrogate with up to `max_obs_rows` Cholesky rows.
-    #[must_use]
-    pub fn with_capacity(
-        max_obs_rows: usize,
-        dim: usize,
-        keep_boundary: usize,
-        keep_worst: usize,
-    ) -> Self {
-        let kb = keep_boundary.max(1);
-        let kw = keep_worst.max(1);
-
-        Self {
-            dim,
-            keep_boundary: kb,
-            keep_worst: kw,
-            surrogate_ws: SurrogateWorkspace::with_capacity(max_obs_rows, dim),
-            u_buf: vec![0.0_f64; dim],
-            qmc_buf: vec![0.0_f64; dim],
-            boundary_coords: vec![0.0_f64; kb * dim],
-            boundary_scores: vec![f64::NEG_INFINITY; kb],
-            boundary_means: vec![0.0_f64; kb],
-            boundary_stds: vec![0.0_f64; kb],
-            boundary_len: 0,
-            worst_coords: vec![0.0_f64; kw * dim],
-            worst_vals: vec![f64::INFINITY; kw],
-            worst_len: 0,
-        }
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.boundary_len = 0;
-        self.worst_len = 0;
-    }
-}
-
-/// Summary statistics from one streaming [`screen_gp_pool_with_workspace`] pass.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StreamingScreenSummary {
-    /// Number of candidate mismatch vectors screened.
-    pub screened: usize,
-    /// Number of vectors with predicted mean $\hat{\mu}(\mathbf{u}) \le t$.
-    pub fail_count: usize,
-    /// Number of candidates that required the $O(M^2)$ variance solve (the rest
-    /// were mathematically certified safe by the exact $O(M)$ mean-first bound).
-    pub variance_solves: usize,
-    /// Minimum Echard $U$-value observed across the screened pool (exact whenever `< u_target`).
-    pub min_u: f64,
-    /// Unconditional surrogate response mean across the screened pool.
-    pub response_mean: f64,
-    /// Unconditional surrogate response standard deviation across the screened pool.
-    pub response_std: f64,
-}
-
-/// Stream `pool_size` standard-normal mismatch vectors through `surrogate` with
-/// **zero heap allocations** inside the hot loop, using an exact $O(M)$
-/// mean-first lower bound ($U(\mathbf{u}) \ge |\hat{\mu}(\mathbf{u}) - t| / \sigma_{\text{prior}}$)
-/// to skip the $O(M^2)$ variance solve on points far from the failure boundary.
-///
-/// The top boundary candidates and worst failing vectors are populated inside `ws`.
-///
-/// # Errors
-///
-/// Rejects dimension mismatches, non-finite thresholds, or zero `pool_size`.
-#[allow(clippy::too_many_arguments)]
-pub fn screen_gp_pool_with_workspace(
-    surrogate: &SurrogateModel,
-    dim: usize,
-    pool_size: usize,
-    threshold: f64,
-    u_target: f64,
-    criterion: ActiveLearningCriterion,
-    seed: u64,
-    mut qmc: Option<&mut OwenSobol>,
-    ws: &mut HighSigmaScreenWorkspace,
-) -> Result<StreamingScreenSummary> {
-    if dim == 0 || ws.dim != dim {
-        return Err(Error::DimensionMismatch {
-            expected: dim,
-            actual: ws.dim,
-        });
-    }
-
-    if pool_size == 0 || !threshold.is_finite() || !u_target.is_finite() || u_target < 0.0 {
-        return Err(Error::InvalidParameter(
-            "invalid streaming screen parameters",
-        ));
-    }
-
-    ws.reset();
-    let mut rng = CounterRng::new(seed);
-    let mut fail_count = 0_usize;
-    let mut variance_solves = 0_usize;
-    let mut min_u = f64::INFINITY;
-    let mut min_retained_score = f64::NEG_INFINITY;
-
-    // Welford online mean & M2 for unconditional Cpk.
-    let mut w_mean = 0.0_f64;
-    let mut w_m2 = 0.0_f64;
-
-    for idx in 0..pool_size {
-        if let Some(seq) = qmc.as_deref_mut() {
-            let _ = seq.next_into(&mut ws.qmc_buf[..dim]);
-
-            for j in 0..dim {
-                let p = ws.qmc_buf[j].clamp(1e-12, 1.0 - 1e-12);
-                ws.u_buf[j] = fast_normal_inv_cdf(p);
-            }
-        } else {
-            for slot in ws.u_buf.iter_mut().take(dim) {
-                *slot = rng.next_normal();
-            }
-        }
-
-        let mean = surrogate.predict_mean_with_workspace(&ws.u_buf[..dim], &mut ws.surrogate_ws)?;
-
-        let count_f = (idx + 1) as f64;
-        let delta = mean - w_mean;
-        w_mean += delta / count_f;
-        w_m2 += delta * (mean - w_mean);
-
-        if mean <= threshold {
-            fail_count += 1;
-            insert_worst_from_u_buf(ws, mean);
-        }
-
-        let abs_diff = (mean - threshold).abs();
-
-        // Compute the exact variance threshold below which this candidate is mathematically
-        // guaranteed to satisfy U >= cutoff_u (and EFF == 0 for BichonEff when outside band):
-        //   var <= (abs_diff / cutoff_u)^2  ==>  abs_diff / sqrt(var) >= cutoff_u!
-        let cutoff_u = match criterion {
-            ActiveLearningCriterion::EchardU => {
-                if min_retained_score.is_finite() {
-                    (-min_retained_score).max(u_target)
-                } else {
-                    f64::INFINITY
-                }
-            }
-            ActiveLearningCriterion::BichonEff { band_sigma } => {
-                if ws.boundary_len < ws.keep_boundary {
-                    f64::INFINITY
-                } else {
-                    band_sigma.max(u_target)
-                }
-            }
-        };
-
-        let var_stop = if cutoff_u.is_finite() && cutoff_u > 0.0 {
-            let ratio = abs_diff / cutoff_u;
-            ratio * ratio
-        } else {
-            -1.0
-        };
-
-        let Some(var) =
-            surrogate.finish_variance_bounded_with_workspace(var_stop, &mut ws.surrogate_ws)?
-        else {
-            if cutoff_u < min_u {
-                min_u = cutoff_u;
-            }
-
-            continue;
-        };
-
-        variance_solves += 1;
-        let sd = var.sqrt();
-
-        let u_val = if sd <= 1e-15 {
-            if abs_diff == 0.0 { 0.0 } else { f64::INFINITY }
-        } else {
-            abs_diff / sd
-        };
-
-        if u_val < min_u {
-            min_u = u_val;
-        }
-
-        let priority = match criterion {
-            ActiveLearningCriterion::EchardU => -u_val,
-            ActiveLearningCriterion::BichonEff { band_sigma } => {
-                if sd <= 1e-15 {
-                    0.0
-                } else {
-                    bichon_eff_scaled(mean, sd, threshold, band_sigma).map_or(0.0, |v| v.value)
-                }
-            }
-        };
-
-        if priority > min_retained_score || ws.boundary_len < ws.keep_boundary {
-            min_retained_score = insert_boundary_from_u_buf(ws, priority, mean, sd);
-        }
-    }
-
-    let response_std = if pool_size > 1 {
-        (w_m2 / (pool_size as f64)).max(0.0).sqrt()
-    } else {
-        0.0
-    };
-
-    Ok(StreamingScreenSummary {
-        screened: pool_size,
-        fail_count,
-        variance_solves,
-        min_u,
-        response_mean: w_mean,
-        response_std,
-    })
-}
-
-/// Zero-allocation helper borrowing `ws.u_buf` and writing into `ws.boundary_*` cleanly.
-#[inline]
-fn insert_boundary_from_u_buf(
-    ws: &mut HighSigmaScreenWorkspace,
-    score: f64,
-    mean: f64,
-    std: f64,
-) -> f64 {
-    let d = ws.dim;
-
-    if ws.boundary_len < ws.keep_boundary {
-        let slot = ws.boundary_len;
-        ws.boundary_coords[slot * d..(slot + 1) * d].copy_from_slice(&ws.u_buf[..d]);
-        ws.boundary_scores[slot] = score;
-        ws.boundary_means[slot] = mean;
-        ws.boundary_stds[slot] = std;
-        ws.boundary_len += 1;
-
-        if ws.boundary_len < ws.keep_boundary {
-            return f64::NEG_INFINITY;
-        }
-    } else {
-        let mut min_idx = 0_usize;
-        let mut min_score = ws.boundary_scores[0];
-
-        for (i, &s) in ws
-            .boundary_scores
-            .iter()
-            .enumerate()
-            .take(ws.boundary_len)
-            .skip(1)
-        {
-            if s < min_score {
-                min_score = s;
-                min_idx = i;
-            }
-        }
-
-        if score <= min_score {
-            return min_score;
-        }
-
-        ws.boundary_coords[min_idx * d..(min_idx + 1) * d].copy_from_slice(&ws.u_buf[..d]);
-        ws.boundary_scores[min_idx] = score;
-        ws.boundary_means[min_idx] = mean;
-        ws.boundary_stds[min_idx] = std;
-    }
-
-    let mut min_score = ws.boundary_scores[0];
-
-    for &s in ws.boundary_scores.iter().take(ws.boundary_len).skip(1) {
-        if s < min_score {
-            min_score = s;
-        }
-    }
-
-    min_score
-}
-
-/// Zero-allocation helper inserting `ws.u_buf` into `ws.worst_*` without split-borrow issues.
-#[inline]
-fn insert_worst_from_u_buf(ws: &mut HighSigmaScreenWorkspace, val: f64) {
-    let d = ws.dim;
-
-    if ws.worst_len < ws.keep_worst {
-        let slot = ws.worst_len;
-        ws.worst_coords[slot * d..(slot + 1) * d].copy_from_slice(&ws.u_buf[..d]);
-        ws.worst_vals[slot] = val;
-        ws.worst_len += 1;
-        return;
-    }
-
-    let mut max_idx = 0_usize;
-    let mut max_val = ws.worst_vals[0];
-
-    for (i, &v) in ws.worst_vals.iter().enumerate().take(ws.worst_len).skip(1) {
-        if v > max_val {
-            max_val = v;
-            max_idx = i;
-        }
-    }
-
-    if val < max_val {
-        ws.worst_coords[max_idx * d..(max_idx + 1) * d].copy_from_slice(&ws.u_buf[..d]);
-        ws.worst_vals[max_idx] = val;
-    }
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(super) struct ExactObs {
+    pub(super) u: Vec<f64>,
+    pub(super) value: f64,
+    pub(super) grad: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct ExactObs {
-    u: Vec<f64>,
-    value: f64,
-    grad: Option<Vec<f64>>,
-}
-
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-enum EstimatorPhase {
+pub(super) enum EstimatorPhase {
     InitDoe,
     AkMcs,
     AkSs,
@@ -567,44 +258,6 @@ mod serde_f64_inf {
     {
         let opt = Option::<f64>::deserialize(deserializer)?;
         Ok(opt.unwrap_or(f64::INFINITY))
-    }
-}
-
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct SubsetState {
-    level: usize,
-    level_enrich_count: usize,
-    log_pf: f64,
-    cov_sq_sum: f64,
-    prev_threshold: Option<f64>,
-    prev_seeds: Vec<Vec<f64>>,
-    level_rng_seeds: Vec<u64>,
-    nominal_mean: f64,
-    nominal_std: f64,
-    nominal_recorded: bool,
-}
-
-impl SubsetState {
-    fn new(max_levels: usize, rng: &mut CounterRng) -> Self {
-        let mut level_rng_seeds = Vec::with_capacity(max_levels.max(1));
-
-        for _ in 0..max_levels.max(1) {
-            level_rng_seeds.push(rng.next_u64());
-        }
-
-        Self {
-            level: 0,
-            level_enrich_count: 0,
-            log_pf: 0.0,
-            cov_sq_sum: 0.0,
-            prev_threshold: None,
-            prev_seeds: Vec::new(),
-            level_rng_seeds,
-            nominal_mean: 0.0,
-            nominal_std: 0.0,
-            nominal_recorded: false,
-        }
     }
 }
 
@@ -643,11 +296,11 @@ pub struct HighSigmaCheckpoint {
 
 /// Solido-class Active-Learning High-Sigma (`4σ–6σ+`) failure-boundary estimator.
 ///
-/// Screens `100k–1M+` standard-normal mismatch vectors on a GP / GEK surrogate,
-/// dispatches exact evaluations strictly near the active failure boundary in
-/// parallel [`AskTellSolver`] batches, and certifies failure probability,
-/// Clopper–Pearson confidence intervals, `Cpk`, worst failing samples, and
-/// Sobol/SRC mismatch-contribution Pareto rankings.
+/// Screens `100k–1M+` standard-normal mismatch vectors on a GP / GEK surrogate
+/// using 8-query blocked screening, dispatches exact evaluations strictly near
+/// the active failure boundary in parallel [`AskTellSolver`] batches, and
+/// certifies failure probability, Clopper–Pearson confidence intervals, `Cpk`,
+/// worst failing samples, and $O(n N d)$ Sobol/SRC mismatch-contribution Pareto rankings.
 #[derive(Clone, Debug)]
 pub struct ActiveHighSigmaEstimator {
     dim: usize,
@@ -883,7 +536,15 @@ impl ActiveHighSigmaEstimator {
         );
 
         let worst_failures = self.collect_worst_failures();
-        let (pareto, src_r_squared) = self.compute_sobol_src_pareto()?;
+        let (pareto, src_r_squared) = match self.surrogate {
+            Some(ref surr) => compute_sobol_src_pareto(
+                surr,
+                self.dim,
+                self.options.sobol_base_samples,
+                self.options.seed,
+            )?,
+            None => (Vec::new(), 0.0),
+        };
 
         Ok(HighSigmaReport {
             failure_prob: pf,
@@ -939,10 +600,20 @@ impl ActiveHighSigmaEstimator {
 
         let pts: Vec<&[f64]> = self.observations.iter().map(|o| o.u.as_slice()).collect();
         let vals: Vec<f64> = self.observations.iter().map(|o| o.value).collect();
-        let init_k = self.initial_kernel(&vals);
+        // Warm-start MLE refits from previous fitted kernel instead of cold-starting!
+        let init_k = self
+            .surrogate
+            .as_ref()
+            .map_or_else(|| self.initial_kernel(&vals), |s| s.kernel().clone());
         let reserve = n + 48;
+        let (max_iters, grad_tol) = if self.surrogate.is_some() {
+            (12, 1e-3)
+        } else {
+            (45, 1e-5)
+        };
         let fit_opts = GpFitOptions::default()
-            .with_max_iters(45)
+            .with_max_iters(max_iters)
+            .with_grad_tol(grad_tol)
             .with_length_scale_bounds(0.3, 60.0);
 
         let all_grads =
@@ -1074,7 +745,6 @@ impl ActiveHighSigmaEstimator {
             self.final_levels = 1;
             self.surrogate_worst = extract_worst_from_ws(&ws);
 
-            // If we just certified the 25k staging pool, immediately escalate to the full pool!
             if !self.ak_mcs_stage_full
                 && !force_finish
                 && (summary.min_u >= self.options.u_target
@@ -1136,231 +806,7 @@ impl ActiveHighSigmaEstimator {
         }
     }
 
-    fn advance_subset_and_select_batch(&mut self, batch_size: usize) -> Result<Vec<Vec<f64>>> {
-        let Some(ref surr) = self.surrogate else {
-            return Ok(Vec::new());
-        };
-
-        let n_seeds = ((self.options.subset_samples_per_level as f64)
-            * self.options.subset_level_prob)
-            .round()
-            .max(1.0) as usize;
-        let chain_len = (self.options.subset_samples_per_level / n_seeds).max(2);
-        let n_actual = n_seeds * chain_len;
-        let p0_eff = (n_seeds as f64) / (n_actual as f64);
-        let mut sws = SurrogateWorkspace::with_capacity(surr.obs_rows() + 8, self.dim);
-
-        let mut pool_coords = vec![0.0_f64; n_actual * self.dim];
-        let mut pool_means = vec![0.0_f64; n_actual];
-        let mut pool_stds = vec![0.0_f64; n_actual];
-
-        loop {
-            let level = self.subset.level;
-            let level_seed = self.subset.level_rng_seeds[level];
-
-            // 1. Generate conditional level pool purely on the GP surrogate (millisecond runtime!).
-            if level == 0 {
-                generate_level0_gaussian_pool(self.dim, n_actual, level_seed, &mut pool_coords);
-            } else {
-                generate_mma_level_pool(
-                    self.dim,
-                    &self.subset.prev_seeds,
-                    chain_len,
-                    self.subset.prev_threshold.unwrap_or(f64::INFINITY),
-                    self.options.subset_proposal_std,
-                    level_seed,
-                    surr,
-                    &mut sws,
-                    &mut pool_coords,
-                )?;
-            }
-
-            // 2. Predict surrogate (mean, std) across the level pool.
-            for i in 0..n_actual {
-                let u = &pool_coords[i * self.dim..(i + 1) * self.dim];
-                let pred = surr.predict_with_workspace(u, &mut sws)?;
-                pool_means[i] = pred.mean;
-                pool_stds[i] = pred.std_dev;
-            }
-            self.surrogate_screened += n_actual;
-
-            if level == 0 {
-                let (m, s) = mean_and_std(&pool_means);
-                self.subset.nominal_mean = m;
-                self.subset.nominal_std = s;
-                self.subset.nominal_recorded = true;
-            }
-
-            // 3. Determine intermediate level threshold t_k = max(t_final, q_{p0}(mu)).
-            let mut order: Vec<usize> = (0..n_actual).collect();
-            order.sort_by(|&a, &b| pool_means[a].total_cmp(&pool_means[b]));
-
-            let level_fails = pool_means
-                .iter()
-                .filter(|&&y| y <= self.options.threshold)
-                .count();
-            let raw_thresh =
-                f64::midpoint(pool_means[order[n_seeds - 1]], pool_means[order[n_seeds]]);
-            let is_final = level_fails >= n_seeds
-                || raw_thresh <= self.options.threshold
-                || level + 1 >= self.options.subset_max_levels;
-            let t_k = if is_final {
-                self.options.threshold
-            } else {
-                raw_thresh.max(self.options.threshold)
-            };
-
-            let status = ak_mcs_status(&pool_means, &pool_stds, t_k, self.options.u_target)
-                .map_err(|_| Error::InvalidParameter("AK-SS status computation failed"))?;
-
-            // 4. If boundary uncertainty exceeds target and budget permits, dispatch active batch!
-            let can_enrich = !status.converged_u
-                && self.subset.level_enrich_count < self.options.max_enrich_per_level
-                && self.evaluations < self.options.max_exact_evaluations;
-
-            if can_enrich {
-                let mut cand_vecs: Vec<Vec<f64>> = Vec::new();
-                let mut cand_means: Vec<f64> = Vec::new();
-                let mut cand_stds: Vec<f64> = Vec::new();
-
-                for i in 0..n_actual {
-                    let u = &pool_coords[i * self.dim..(i + 1) * self.dim];
-
-                    if !self.is_already_sampled(u) {
-                        cand_vecs.push(u.to_vec());
-                        cand_means.push(pool_means[i]);
-                        cand_stds.push(pool_stds[i]);
-                    }
-                }
-
-                if !cand_vecs.is_empty() {
-                    let want = batch_size
-                        .min(self.options.max_enrich_per_level - self.subset.level_enrich_count)
-                        .min(self.options.max_exact_evaluations - self.evaluations)
-                        .max(1);
-                    let refs: Vec<&[f64]> = cand_vecs.iter().map(Vec::as_slice).collect();
-                    let chosen = select_ak_mcs_batch(
-                        &refs,
-                        &cand_means,
-                        &cand_stds,
-                        t_k,
-                        want,
-                        self.options.min_batch_separation,
-                        self.options.criterion,
-                    )
-                    .map_err(|_| Error::InvalidParameter("AK-SS batch selection failed"))?;
-
-                    if !chosen.is_empty() {
-                        self.subset.level_enrich_count += chosen.len();
-                        return Ok(chosen.into_iter().map(|i| cand_vecs[i].clone()).collect());
-                    }
-                }
-            }
-
-            // 5. Level certified (or capped): accumulate probability & CoV and advance!
-            if is_final {
-                self.finish_subset_level(
-                    &pool_coords,
-                    &pool_means,
-                    n_seeds,
-                    chain_len,
-                    level_fails,
-                    status.min_u,
-                )?;
-                return Ok(Vec::new());
-            }
-
-            let gamma = if level == 0 {
-                0.0
-            } else {
-                estimate_chain_gamma(&pool_means, n_seeds, chain_len, t_k, p0_eff)
-            };
-            self.subset.log_pf += p0_eff.ln();
-            self.subset.cov_sq_sum +=
-                ((1.0 - p0_eff) / (p0_eff * (n_actual as f64))) * (1.0 + gamma);
-            self.subset.prev_threshold = Some(t_k);
-            self.subset.prev_seeds = order
-                .iter()
-                .take(n_seeds)
-                .map(|&idx| pool_coords[idx * self.dim..(idx + 1) * self.dim].to_vec())
-                .collect();
-            self.subset.level += 1;
-            self.subset.level_enrich_count = 0;
-        }
-    }
-
-    fn finish_subset_level(
-        &mut self,
-        pool_coords: &[f64],
-        pool_means: &[f64],
-        n_seeds: usize,
-        chain_len: usize,
-        level_fails: usize,
-        min_u: f64,
-    ) -> Result<()> {
-        let n_actual = n_seeds * chain_len;
-        let level = self.subset.level;
-
-        if level_fails == 0 {
-            self.final_pf = 0.0;
-            self.final_std_error = 0.0;
-            self.final_cov = 0.0;
-            self.final_ci = clopper_pearson(0, n_actual as u64, self.options.confidence)
-                .map_err(|_| Error::InvalidParameter("clopper-pearson failed"))?;
-        } else {
-            let p_last = (level_fails as f64) / (n_actual as f64);
-            let gamma = if level == 0 {
-                0.0
-            } else {
-                estimate_chain_gamma(
-                    pool_means,
-                    n_seeds,
-                    chain_len,
-                    self.options.threshold,
-                    p_last,
-                )
-            };
-
-            let log_pf = self.subset.log_pf + p_last.ln();
-            let cov_sq = self.subset.cov_sq_sum
-                + ((1.0 - p_last) / (p_last * (n_actual as f64))) * (1.0 + gamma);
-            let pf = log_pf.exp().clamp(0.0, 1.0);
-            let cov = cov_sq.max(0.0).sqrt();
-            let se = pf * cov;
-
-            self.final_pf = pf;
-            self.final_cov = cov;
-            self.final_std_error = se;
-            self.final_ci = subset_clopper_pearson_ci(pf, cov, n_actual, self.options.confidence)?;
-        }
-
-        self.final_min_u = min_u;
-        self.final_mean = self.subset.nominal_mean;
-        self.final_std = self.subset.nominal_std;
-        self.final_levels = level + 1;
-        self.converged = min_u >= self.options.u_target;
-        self.surrogate_worst = extract_worst_from_pool(
-            pool_coords,
-            pool_means,
-            self.dim,
-            self.options.threshold,
-            self.options.top_failures_keep,
-        );
-        self.phase = EstimatorPhase::Finished;
-        Ok(())
-    }
-
-    fn finalize_subset_current_surrogate(&mut self) -> Result<()> {
-        // Complete remaining subset levels purely on the latest surrogate without
-        // requesting additional exact evaluations.
-        let saved_cap = self.options.max_exact_evaluations;
-        self.options.max_exact_evaluations = self.evaluations;
-        let _ = self.advance_subset_and_select_batch(1)?;
-        self.options.max_exact_evaluations = saved_cap;
-        Ok(())
-    }
-
-    fn is_already_sampled(&self, u: &[f64]) -> bool {
+    pub(super) fn is_already_sampled(&self, u: &[f64]) -> bool {
         self.observations.iter().any(|o| l2_dist_sq(&o.u, u) < 1e-8)
             || self.pending.iter().any(|c| l2_dist_sq(&c.point, u) < 1e-8)
     }
@@ -1388,105 +834,6 @@ impl ActiveHighSigmaEstimator {
         all.sort_by(|a, b| a.limit_state.total_cmp(&b.limit_state));
         all.truncate(self.options.top_failures_keep);
         all
-    }
-
-    fn compute_sobol_src_pareto(&self) -> Result<(Vec<OffenderRank>, f64)> {
-        let n = self.options.sobol_base_samples;
-
-        if n < 8 {
-            return Ok((Vec::new(), 0.0));
-        }
-
-        let Some(ref surr) = self.surrogate else {
-            return Ok((Vec::new(), 0.0));
-        };
-
-        let d = self.dim;
-        let mut sws = SurrogateWorkspace::with_capacity(surr.obs_rows() + 8, d);
-        let mut a_flat = vec![0.0_f64; n * d];
-        let mut b_flat = vec![0.0_f64; n * d];
-
-        if 2 * d <= MAX_SOBOL_DIM {
-            let mut qmc = Sobol::with_scramble(2 * d, self.options.seed ^ 0x50B0_1111)
-                .map_err(|_| Error::InvalidParameter("sobol init failed"))?;
-            qmc.seek(1);
-            let mut row = vec![0.0_f64; 2 * d];
-
-            for k in 0..n {
-                qmc.next_into(&mut row)
-                    .map_err(|_| Error::InvalidParameter("sobol draw failed"))?;
-
-                for j in 0..d {
-                    a_flat[k * d + j] = fast_normal_inv_cdf(row[j].clamp(1e-12, 1.0 - 1e-12));
-                    b_flat[k * d + j] = fast_normal_inv_cdf(row[d + j].clamp(1e-12, 1.0 - 1e-12));
-                }
-            }
-        } else {
-            let mut rng = CounterRng::new(self.options.seed ^ 0x50B0_1111);
-
-            for slot in &mut a_flat {
-                *slot = rng.next_normal();
-            }
-
-            for slot in &mut b_flat {
-                *slot = rng.next_normal();
-            }
-        }
-
-        let mut y_a = vec![0.0_f64; n];
-        let mut y_b = vec![0.0_f64; n];
-        let mut y_ab_flat = vec![0.0_f64; d * n];
-        let mut pt = vec![0.0_f64; d];
-
-        for k in 0..n {
-            let row_a = &a_flat[k * d..(k + 1) * d];
-            let row_b = &b_flat[k * d..(k + 1) * d];
-            y_a[k] = surr.predict_mean_with_workspace(row_a, &mut sws)?;
-            y_b[k] = surr.predict_mean_with_workspace(row_b, &mut sws)?;
-
-            pt.copy_from_slice(row_a);
-
-            for j in 0..d {
-                let saved = pt[j];
-                pt[j] = row_b[j];
-                y_ab_flat[j * n + k] = surr.predict_mean_with_workspace(&pt, &mut sws)?;
-                pt[j] = saved;
-            }
-        }
-
-        let y_ab_slices: Vec<&[f64]> = (0..d).map(|j| &y_ab_flat[j * n..(j + 1) * n]).collect();
-        let sobol_rep = sobol_indices_from_samples(&y_a, &y_b, &y_ab_slices)
-            .map_err(|_| Error::InvalidParameter("sobol index calculation failed"))?;
-
-        let (src_coeffs, r2) = match src_coefficients(&a_flat, d, &y_a) {
-            Ok(reg) => (reg.coefficients, reg.r_squared),
-            Err(_) => (vec![0.0; d], 0.0),
-        };
-
-        let st_sum: f64 = sobol_rep.total_order.iter().map(|&v| v.max(0.0)).sum();
-
-        let mut pareto: Vec<OffenderRank> = (0..d)
-            .map(|j| {
-                let st = sobol_rep.total_order[j].max(0.0);
-                let share = if st_sum > 0.0 { st / st_sum } else { 0.0 };
-
-                OffenderRank {
-                    param_index: j,
-                    first_order: sobol_rep.first_order[j],
-                    total_order: sobol_rep.total_order[j],
-                    src_coefficient: src_coeffs[j],
-                    variance_share: share,
-                }
-            })
-            .collect();
-
-        pareto.sort_by(|a, b| {
-            b.total_order
-                .total_cmp(&a.total_order)
-                .then_with(|| a.param_index.cmp(&b.param_index))
-        });
-
-        Ok((pareto, r2))
     }
 
     fn make_candidate(&mut self, u: Vec<f64>) -> Candidate {
@@ -1529,7 +876,6 @@ impl AskTellSolver for ActiveHighSigmaEstimator {
                 return Ok(out);
             }
 
-            // All initial DOE points dispatched; fit surrogate and pick active phase.
             if self.surrogate.is_none() && self.observations.len() >= 2 {
                 self.fit_surrogate()?;
             }
@@ -1544,8 +890,6 @@ impl AskTellSolver for ActiveHighSigmaEstimator {
                     self.phase = EstimatorPhase::AkSs;
                 }
                 HighSigmaMethod::Auto => {
-                    // Quick pilot screen on the fitted GP to detect whether failures
-                    // are rare enough to require Subset Simulation (AK-SS).
                     let pilot_n = self.options.pool_size.min(50_000);
                     let pilot_fails = if let Some(ref surr) = self.surrogate {
                         let mut ws = HighSigmaScreenWorkspace::with_capacity(
@@ -1771,358 +1115,4 @@ impl AskTellSolver for ActiveHighSigmaEstimator {
 
         Ok(est)
     }
-}
-
-fn generate_initial_gaussian_doe(
-    dim: usize,
-    n_init: usize,
-    spread_sigma: f64,
-    rng: &mut CounterRng,
-) -> Vec<Vec<f64>> {
-    let mut pts = Vec::with_capacity(n_init);
-    let seed = rng.next_u64();
-    let mut qmc = if dim <= MAX_SOBOL_DIM {
-        OwenSobol::new(dim, seed).ok()
-    } else {
-        None
-    };
-    let mut buf = vec![0.0_f64; dim];
-    let n_core = n_init / 2;
-
-    for i in 0..n_init {
-        let scale = if i < n_core { 1.0 } else { spread_sigma };
-
-        if let Some(ref mut seq) = qmc {
-            let _ = seq.next_into(&mut buf);
-
-            for slot in &mut buf {
-                *slot = scale * fast_normal_inv_cdf(slot.clamp(1e-12, 1.0 - 1e-12));
-            }
-        } else {
-            for slot in &mut buf {
-                *slot = scale * rng.next_normal();
-            }
-        }
-
-        pts.push(buf.clone());
-    }
-
-    pts
-}
-
-fn generate_level0_gaussian_pool(dim: usize, n: usize, seed: u64, out: &mut [f64]) {
-    if dim <= MAX_SOBOL_DIM
-        && let Ok(mut qmc) = OwenSobol::new(dim, seed)
-    {
-        for i in 0..n {
-            let row = &mut out[i * dim..(i + 1) * dim];
-            let _ = qmc.next_into(row);
-
-            for slot in row.iter_mut() {
-                *slot = fast_normal_inv_cdf(slot.clamp(1e-12, 1.0 - 1e-12));
-            }
-        }
-
-        return;
-    }
-
-    let mut rng = CounterRng::new(seed);
-
-    for slot in out.iter_mut().take(n * dim) {
-        *slot = rng.next_normal();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn generate_mma_level_pool(
-    dim: usize,
-    prev_seeds: &[Vec<f64>],
-    chain_len: usize,
-    prev_threshold: f64,
-    proposal_std: f64,
-    seed: u64,
-    surr: &SurrogateModel,
-    ws: &mut SurrogateWorkspace,
-    out: &mut [f64],
-) -> Result<()> {
-    let mut rng = CounterRng::new(seed);
-    let mut cand = vec![0.0_f64; dim];
-
-    for (s, seed_vec) in prev_seeds.iter().enumerate() {
-        let base = s * chain_len;
-        out[base * dim..(base + 1) * dim].copy_from_slice(seed_vec);
-
-        for step in 1..chain_len {
-            let prev_idx = base + step - 1;
-            let cur_idx = base + step;
-
-            // Component-wise Modified Metropolis–Hastings against standard normal N(0, 1).
-            for j in 0..dim {
-                let xj = out[prev_idx * dim + j];
-                let prop = xj + proposal_std * rng.next_normal();
-                let log_acc = 0.5 * (xj * xj - prop * prop);
-
-                if log_acc >= 0.0 || rng.next_f64().max(1e-300).ln() < log_acc {
-                    cand[j] = prop;
-                } else {
-                    cand[j] = xj;
-                }
-            }
-
-            let y_cand = surr.predict_mean_with_workspace(&cand, ws)?;
-
-            if y_cand <= prev_threshold {
-                out[cur_idx * dim..(cur_idx + 1) * dim].copy_from_slice(&cand);
-            } else {
-                let prev_start = prev_idx * dim;
-                let cur_start = cur_idx * dim;
-
-                for j in 0..dim {
-                    out[cur_start + j] = out[prev_start + j];
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Au & Beck (2001) Eq. (27) Markov chain correlation factor $\gamma$ across
-/// `n_seeds` independent chains of length `chain_len`.
-fn estimate_chain_gamma(
-    responses: &[f64],
-    n_seeds: usize,
-    chain_len: usize,
-    threshold: f64,
-    p: f64,
-) -> f64 {
-    if chain_len <= 1 || p <= 0.0 || p >= 1.0 {
-        return 0.0;
-    }
-
-    let r0 = p * (1.0 - p);
-
-    if r0 <= 0.0 {
-        return 0.0;
-    }
-
-    let mut gamma = 0.0_f64;
-
-    for lag in 1..chain_len {
-        let mut sum_prod = 0.0_f64;
-        let pairs_per_chain = chain_len - lag;
-
-        for s in 0..n_seeds {
-            let base = s * chain_len;
-
-            for j in 0..pairs_per_chain {
-                let a = usize::from(responses[base + j] <= threshold);
-                let b = usize::from(responses[base + j + lag] <= threshold);
-                sum_prod += (a * b) as f64;
-            }
-        }
-
-        let rk = sum_prod / ((n_seeds * pairs_per_chain) as f64) - p * p;
-        let rho_k = rk / r0;
-        let weight = 1.0 - (lag as f64) / (chain_len as f64);
-        gamma += 2.0 * weight * rho_k;
-    }
-
-    gamma.max(0.0)
-}
-
-/// Construct a conservative Clopper–Pearson interval matching Subset Simulation's
-/// effective binomial sample size (`k_eff ≈ 1 / cov^2`, `n_eff = k_eff / pf`),
-/// falling back cleanly to a log-normal CI if `n_eff` overflows `u64`.
-fn subset_clopper_pearson_ci(
-    pf: f64,
-    cov: f64,
-    min_trials: usize,
-    confidence: f64,
-) -> Result<ConfidenceInterval> {
-    if pf <= 0.0 {
-        return clopper_pearson(0, min_trials as u64, confidence)
-            .map_err(|_| Error::InvalidParameter("clopper-pearson failed"));
-    }
-
-    if pf >= 1.0 {
-        return clopper_pearson(min_trials as u64, min_trials as u64, confidence)
-            .map_err(|_| Error::InvalidParameter("clopper-pearson failed"));
-    }
-
-    let cov_clamped = cov.max(1e-4);
-    let k_eff_f = ((1.0 - pf) / (cov_clamped * cov_clamped)).clamp(1.0, 10_000.0);
-    let n_eff_f = (k_eff_f / pf).round();
-
-    if n_eff_f.is_finite() && n_eff_f >= k_eff_f && n_eff_f < 1e15 {
-        let k_u = (k_eff_f.round() as u64).max(1);
-        let n_u = (n_eff_f as u64).max(k_u);
-
-        if let Ok(mut ci) = clopper_pearson(k_u, n_u, confidence)
-            && ci.lower <= pf
-            && pf <= ci.upper
-            && ci.upper > ci.lower
-        {
-            ci.point_estimate = pf;
-            return Ok(ci);
-        }
-    }
-
-    // Extreme tail fallback (e.g. > 7.5 sigma where n_eff > 1e15): exact log-normal CI.
-    let z = -normal_inv_cdf(0.5 * (1.0 - confidence));
-    let factor = (z * cov_clamped).exp();
-
-    Ok(ConfidenceInterval {
-        lower: (pf / factor).clamp(0.0, 1.0),
-        upper: (pf * factor).clamp(0.0, 1.0),
-        point_estimate: pf,
-        confidence,
-    })
-}
-
-fn compute_cpk(mean: f64, std: f64, lsl: f64, usl: Option<f64>) -> f64 {
-    if !std.is_finite() || std <= 0.0 {
-        return if mean > lsl { f64::INFINITY } else { 0.0 };
-    }
-
-    let cpl = (mean - lsl) / (3.0 * std);
-
-    match usl {
-        Some(u) => cpl.min((u - mean) / (3.0 * std)),
-        None => cpl,
-    }
-}
-
-fn mean_and_std(vals: &[f64]) -> (f64, f64) {
-    if vals.is_empty() {
-        return (0.0, 0.0);
-    }
-
-    let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
-    let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
-    (mean, var.max(0.0).sqrt())
-}
-
-/// Fast minimax rational inverse standard-normal CDF (Acklam 2003, max
-/// relative error `< 1.15e-9` on `(1e-12, 1 - 1e-12)`) for million-point
-/// streaming QMC-to-Gaussian screening in nanoseconds per sample.
-#[inline]
-fn fast_normal_inv_cdf(p: f64) -> f64 {
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e+01,
-        2.209_460_984_245_205e+02,
-        -2.759_285_104_469_687e+02,
-        1.383_577_518_672_69e+02,
-        -3.066_479_806_614_716e+01,
-        2.506_628_277_459_239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e+01,
-        1.615_858_368_580_409e+02,
-        -1.556_989_798_598_866e+02,
-        6.680_131_188_771_972e+01,
-        -1.328_068_155_288_572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-03,
-        -3.223_964_580_411_365e-01,
-        -2.400_758_277_161_838e+00,
-        -2.549_732_539_343_734e+00,
-        4.374_664_141_464_968e+00,
-        2.938_163_982_698_783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-03,
-        3.224_671_290_700_398e-01,
-        2.445_134_137_142_996e+00,
-        3.754_408_661_907_416e+00,
-    ];
-
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        let num = ((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5];
-        let den = (((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0;
-        num / den
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        let num = (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q;
-        let den = ((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0;
-        num / den
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        let num = ((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5];
-        let den = (((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0;
-        -(num / den)
-    }
-}
-
-fn l2_norm(v: &[f64]) -> f64 {
-    v.iter().map(|&x| x * x).sum::<f64>().sqrt()
-}
-
-fn extract_worst_from_ws(ws: &HighSigmaScreenWorkspace) -> Vec<FailureSample> {
-    let d = ws.dim;
-    let mut out = Vec::with_capacity(ws.worst_len);
-
-    for i in 0..ws.worst_len {
-        let u = ws.worst_coords[i * d..(i + 1) * d].to_vec();
-        let radius_sigma = l2_norm(&u);
-        out.push(FailureSample {
-            u,
-            limit_state: ws.worst_vals[i],
-            radius_sigma,
-            exact: false,
-        });
-    }
-
-    out.sort_by(|a, b| a.limit_state.total_cmp(&b.limit_state));
-    out
-}
-
-fn extract_worst_from_pool(
-    pool_coords: &[f64],
-    pool_means: &[f64],
-    dim: usize,
-    threshold: f64,
-    keep: usize,
-) -> Vec<FailureSample> {
-    let mut failing: Vec<(usize, f64)> = pool_means
-        .iter()
-        .enumerate()
-        .filter(|&(_, &m)| m <= threshold)
-        .map(|(i, &m)| (i, m))
-        .collect();
-    failing.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    let mut out = Vec::with_capacity(keep.min(failing.len()));
-
-    for (idx, val) in failing {
-        if out.len() >= keep {
-            break;
-        }
-
-        let u = pool_coords[idx * dim..(idx + 1) * dim].to_vec();
-
-        if out
-            .iter()
-            .any(|s: &FailureSample| l2_dist_sq(&s.u, &u) < 1e-6)
-        {
-            continue;
-        }
-
-        let radius_sigma = l2_norm(&u);
-        out.push(FailureSample {
-            u,
-            limit_state: val,
-            radius_sigma,
-            exact: false,
-        });
-    }
-
-    out
 }

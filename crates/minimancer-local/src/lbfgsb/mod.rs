@@ -1,6 +1,7 @@
 //! Box-constrained `L-BFGS-B` optimizer (Byrd–Lu–Nocedal–Zhu) with generalized
-//! Cauchy point, projected conjugate-gradient subspace minimization, strong
-//! Wolfe line search, and zero warm-loop heap allocations.
+//! Cauchy point, $m \times m$ SPD Schur-complement compact representation,
+//! direct primal Woodbury + active-set projected CG subspace minimization,
+//! zero-redundancy strong Wolfe line search, and zero warm-loop heap allocations.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,7 +13,12 @@ use minimancer_core::{
     Bounds, Error, Objective, OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
-use crate::deriv::central_diff_grad_into;
+use crate::deriv::central_diff_grad_with_f0_into;
+mod subspace;
+
+use self::subspace::{
+    compute_generalized_cauchy_point, factor_schur_compact_m, subspace_minimize_woodbury_and_cg,
+};
 use crate::lm::projected_grad_inf_norm;
 
 /// Configuration for [`LbfgsB`].
@@ -78,40 +84,49 @@ pub struct LbfgsBStepSummary {
 /// Reusable workspace guaranteeing **zero heap allocations** inside warm
 /// [`LbfgsB`] iterations.
 pub struct LbfgsBWorkspace {
-    dim: usize,
-    memory: usize,
-    x: Vec<f64>,
-    x_prev: Vec<f64>,
-    x_trial: Vec<f64>,
-    g: Vec<f64>,
-    g_prev: Vec<f64>,
-    g_trial: Vec<f64>,
-    xc: Vec<f64>,
-    d: Vec<f64>,
-    fd_work: Vec<f64>,
+    pub(super) dim: usize,
+    pub(super) memory: usize,
+    pub(super) x: Vec<f64>,
+    pub(super) x_prev: Vec<f64>,
+    pub(super) x_trial: Vec<f64>,
+    pub(super) x_lo: Vec<f64>,
+    pub(super) g: Vec<f64>,
+    pub(super) g_prev: Vec<f64>,
+    pub(super) g_trial: Vec<f64>,
+    pub(super) g_lo: Vec<f64>,
+    pub(super) x_ls_prev: Vec<f64>,
+    pub(super) g_ls_prev: Vec<f64>,
+    pub(super) xc: Vec<f64>,
+    pub(super) d: Vec<f64>,
+    pub(super) fd_work: Vec<f64>,
     // Packed history of up to `memory` (s, y) pairs in oldest-to-newest order.
-    s_hist: Vec<f64>,
-    y_hist: Vec<f64>,
-    rho_hist: Vec<f64>,
-    // Compact L-BFGS representation matrices for B = theta * I - W * M * W^T.
-    sy_mat: Vec<f64>,
-    ss_mat: Vec<f64>,
-    m_mat: Vec<f64>,
-    m_work: Vec<f64>,
+    pub(super) s_hist: Vec<f64>,
+    pub(super) y_hist: Vec<f64>,
+    pub(super) rho_hist: Vec<f64>,
+    // Incrementally maintained m x m inner-product matrices S^T Y and S^T S.
+    pub(super) sy_mat: Vec<f64>,
+    pub(super) ss_mat: Vec<f64>,
+    // m x m SPD Schur-complement lower Cholesky factor R (R R^T = theta S^T S + L D^-1 L^T).
+    pub(super) schur_l: Vec<f64>,
+    pub(super) schur_inv_diag: Vec<f64>,
+    pub(super) schur_rhs: Vec<f64>,
+    // Direct primal Woodbury 2m x 2m linear system buffers.
+    pub(super) woodbury_mat: Vec<f64>,
+    pub(super) woodbury_rhs: Vec<f64>,
     // Cauchy & subspace scratch vectors.
-    t_break: Vec<f64>,
-    order: Vec<usize>,
-    free_mask: Vec<bool>,
-    p_vec: Vec<f64>,
-    c_vec: Vec<f64>,
-    w_tmp: Vec<f64>,
-    m_tmp: Vec<f64>,
-    alpha_two_loop: Vec<f64>,
-    q_two_loop: Vec<f64>,
-    cg_r: Vec<f64>,
-    cg_p: Vec<f64>,
-    cg_ap: Vec<f64>,
-    cg_x: Vec<f64>,
+    pub(super) t_break: Vec<f64>,
+    pub(super) order: Vec<usize>,
+    pub(super) free_mask: Vec<bool>,
+    pub(super) p_vec: Vec<f64>,
+    pub(super) c_vec: Vec<f64>,
+    pub(super) w_tmp: Vec<f64>,
+    pub(super) m_tmp: Vec<f64>,
+    pub(super) alpha_two_loop: Vec<f64>,
+    pub(super) q_two_loop: Vec<f64>,
+    pub(super) cg_r: Vec<f64>,
+    pub(super) cg_p: Vec<f64>,
+    pub(super) cg_ap: Vec<f64>,
+    pub(super) cg_x: Vec<f64>,
 }
 
 impl LbfgsBWorkspace {
@@ -135,9 +150,13 @@ impl LbfgsBWorkspace {
             x: vec![0.0_f64; dim],
             x_prev: vec![0.0_f64; dim],
             x_trial: vec![0.0_f64; dim],
+            x_lo: vec![0.0_f64; dim],
             g: vec![0.0_f64; dim],
             g_prev: vec![0.0_f64; dim],
             g_trial: vec![0.0_f64; dim],
+            g_lo: vec![0.0_f64; dim],
+            x_ls_prev: vec![0.0_f64; dim],
+            g_ls_prev: vec![0.0_f64; dim],
             xc: vec![0.0_f64; dim],
             d: vec![0.0_f64; dim],
             fd_work: vec![0.0_f64; dim],
@@ -146,8 +165,11 @@ impl LbfgsBWorkspace {
             rho_hist: vec![0.0_f64; memory],
             sy_mat: vec![0.0_f64; memory * memory],
             ss_mat: vec![0.0_f64; memory * memory],
-            m_mat: vec![0.0_f64; two_m * two_m],
-            m_work: vec![0.0_f64; two_m * (2 * two_m)],
+            schur_l: vec![0.0_f64; memory * memory],
+            schur_inv_diag: vec![0.0_f64; memory],
+            schur_rhs: vec![0.0_f64; memory],
+            woodbury_mat: vec![0.0_f64; two_m * two_m],
+            woodbury_rhs: vec![0.0_f64; two_m],
             t_break: vec![0.0_f64; dim],
             order: vec![0usize; dim],
             free_mask: vec![true; dim],
@@ -316,9 +338,9 @@ impl LbfgsB {
                 two_loop_direction(n, cur_m, theta, ws);
                 dir_ok = dot_slice(&ws.g, &ws.d) < 0.0;
             } else if let Some(b) = bounds {
-                let compact_ok = cur_m > 0 && build_compact_m(cur_m, theta, ws);
+                let compact_ok = cur_m > 0 && factor_schur_compact_m(cur_m, theta, ws);
                 compute_generalized_cauchy_point(n, cur_m, compact_ok, theta, b, ws);
-                subspace_minimize_projected_cg(n, cur_m, compact_ok, theta, b, ws);
+                subspace_minimize_woodbury_and_cg(n, cur_m, compact_ok, theta, b, ws);
 
                 for i in 0..n {
                     ws.d[i] = ws.cg_x[i] - ws.x[i];
@@ -422,7 +444,7 @@ impl LbfgsB {
             }
 
             if sy > 1e-14 * (ss * yy).sqrt().max(1e-30) && yy > 0.0 {
-                push_history_pair(n, ws, &mut cur_m, sy);
+                push_history_pair(n, ws, &mut cur_m, sy, ss);
                 theta = (yy / sy).clamp(1e-12, 1e12);
             }
 
@@ -477,21 +499,42 @@ fn eval_value_and_grad<P: Objective + ?Sized>(
     } else {
         let fx = problem.eval(x)?;
         *evaluations += 1;
-        let fd_evals = central_diff_grad_into(problem, x, bounds, fd_step, fd_work, grad_out)?;
+        let fd_evals = central_diff_grad_with_f0_into(
+            problem,
+            x,
+            Some(fx),
+            bounds,
+            fd_step,
+            fd_work,
+            grad_out,
+        )?;
         *evaluations += fd_evals;
         *gradient_evaluations += 1;
         Ok(fx)
     }
 }
 
-fn push_history_pair(n: usize, ws: &mut LbfgsBWorkspace, cur_m: &mut usize, sy: f64) {
+/// Incrementally update packed `(S, Y)` history and inner-product matrices
+/// `S^T Y`, `S^T S` in strictly $O(m \cdot n)$ flops (no $O(m^2 n)$ full recompute!).
+fn push_history_pair(n: usize, ws: &mut LbfgsBWorkspace, cur_m: &mut usize, sy: f64, ss: f64) {
     let cap = ws.memory;
 
     if *cur_m == cap {
-        // Shift packed history left by one slot in place (zero allocations).
+        // Shift packed history and trailing (cap-1) x (cap-1) Gram blocks up-left by 1.
         ws.s_hist.copy_within(n..(cap * n), 0);
         ws.y_hist.copy_within(n..(cap * n), 0);
         ws.rho_hist.copy_within(1..cap, 0);
+
+        for i in 0..(cap - 1) {
+            let src_row = (i + 1) * cap;
+            let dst_row = i * cap;
+
+            for j in 0..(cap - 1) {
+                ws.sy_mat[dst_row + j] = ws.sy_mat[src_row + j + 1];
+                ws.ss_mat[dst_row + j] = ws.ss_mat[src_row + j + 1];
+            }
+        }
+
         *cur_m -= 1;
     }
 
@@ -503,23 +546,27 @@ fn push_history_pair(n: usize, ws: &mut LbfgsBWorkspace, cur_m: &mut usize, sy: 
     ws.rho_hist[slot] = 1.0 / sy;
     *cur_m += 1;
 
-    // Refresh small m x m inner-product matrices S^T Y and S^T S.
-    let m = *cur_m;
+    // Only compute the single new row & column `slot` of S^T Y and S^T S (O(m * n)!).
+    let s_new = &ws.s_hist[off..off + n];
+    let y_new = &ws.y_hist[off..off + n];
 
-    for i in 0..m {
+    for i in 0..slot {
         let si = &ws.s_hist[i * n..(i + 1) * n];
+        let yi = &ws.y_hist[i * n..(i + 1) * n];
+        let s_dot = dot_slice(si, s_new);
 
-        for j in 0..m {
-            let yj = &ws.y_hist[j * n..(j + 1) * n];
-            let sj = &ws.s_hist[j * n..(j + 1) * n];
-            ws.sy_mat[i * cap + j] = dot_slice(si, yj);
-            ws.ss_mat[i * cap + j] = dot_slice(si, sj);
-        }
+        ws.ss_mat[i * cap + slot] = s_dot;
+        ws.ss_mat[slot * cap + i] = s_dot;
+        ws.sy_mat[i * cap + slot] = dot_slice(si, y_new);
+        ws.sy_mat[slot * cap + i] = dot_slice(s_new, yi);
     }
+
+    ws.sy_mat[slot * cap + slot] = sy;
+    ws.ss_mat[slot * cap + slot] = ss;
 }
 
 /// Standard two-loop L-BFGS recursion for unconstrained steps (`ws.d = -H_k * g`).
-fn two_loop_direction(n: usize, cur_m: usize, theta: f64, ws: &mut LbfgsBWorkspace) {
+pub(super) fn two_loop_direction(n: usize, cur_m: usize, theta: f64, ws: &mut LbfgsBWorkspace) {
     ws.q_two_loop[..n].copy_from_slice(&ws.g[..n]);
 
     for k in (0..cur_m).rev() {
@@ -553,460 +600,8 @@ fn two_loop_direction(n: usize, cur_m: usize, theta: f64, ws: &mut LbfgsBWorkspa
     }
 }
 
-/// Build the `2m x 2m` middle matrix $M = \begin{bmatrix} -D & L^\top \\ L & \theta S^\top S \end{bmatrix}^{-1}$
-/// via in-place Gauss–Jordan elimination with partial pivoting (zero heap allocations).
-fn build_compact_m(cur_m: usize, theta: f64, ws: &mut LbfgsBWorkspace) -> bool {
-    let k = 2 * cur_m;
-    let cap = ws.memory;
-    let stride = 2 * k;
-
-    for r in 0..k {
-        for c in 0..stride {
-            ws.m_work[r * stride + c] = 0.0;
-        }
-
-        ws.m_work[r * stride + k + r] = 1.0;
-    }
-
-    for i in 0..cur_m {
-        ws.m_work[i * stride + i] = -ws.sy_mat[i * cap + i];
-
-        for j in 0..cur_m {
-            if i > j {
-                let lij = ws.sy_mat[i * cap + j];
-                ws.m_work[(cur_m + i) * stride + j] = lij;
-                ws.m_work[j * stride + (cur_m + i)] = lij;
-            }
-
-            ws.m_work[(cur_m + i) * stride + (cur_m + j)] = theta * ws.ss_mat[i * cap + j];
-        }
-    }
-
-    // Partial-pivoted Gauss–Jordan on k x 2k augmented matrix.
-    for col in 0..k {
-        let mut piv_row = col;
-        let mut piv_abs = ws.m_work[col * stride + col].abs();
-
-        for r in (col + 1)..k {
-            let v = ws.m_work[r * stride + col].abs();
-
-            if v > piv_abs {
-                piv_abs = v;
-                piv_row = r;
-            }
-        }
-
-        if !piv_abs.is_finite() || piv_abs < 1e-14 {
-            return false;
-        }
-
-        if piv_row != col {
-            for c in col..stride {
-                let a = ws.m_work[col * stride + c];
-                let b = ws.m_work[piv_row * stride + c];
-                ws.m_work[col * stride + c] = b;
-                ws.m_work[piv_row * stride + c] = a;
-            }
-        }
-
-        let inv_piv = 1.0 / ws.m_work[col * stride + col];
-
-        for c in col..stride {
-            ws.m_work[col * stride + c] *= inv_piv;
-        }
-
-        for r in 0..k {
-            if r == col {
-                continue;
-            }
-
-            let factor = ws.m_work[r * stride + col];
-
-            if factor != 0.0 {
-                for c in col..stride {
-                    ws.m_work[r * stride + c] -= factor * ws.m_work[col * stride + c];
-                }
-            }
-        }
-    }
-
-    for r in 0..k {
-        for c in 0..k {
-            let v = ws.m_work[r * stride + k + c];
-
-            if !v.is_finite() {
-                return false;
-            }
-
-            ws.m_mat[r * k + c] = v;
-        }
-    }
-
-    true
-}
-
-/// Compute `out = M * v` for the `2 * cur_m` vector `v`.
-#[inline]
-fn mul_m_vec(cur_m: usize, m_mat: &[f64], v: &[f64], out: &mut [f64]) {
-    let k = 2 * cur_m;
-
-    for r in 0..k {
-        let row = &m_mat[r * k..(r + 1) * k];
-        out[r] = dot_slice(row, &v[..k]);
-    }
-}
-
-/// Compute `out = B_k * v = theta * v - W * (M * (W^T * v))` with zero heap allocations.
-fn apply_compact_hessian(
-    n: usize,
-    cur_m: usize,
-    compact_ok: bool,
-    theta: f64,
-    ws: &mut LbfgsBWorkspace,
-    use_cg_p: bool,
-) {
-    let k = 2 * cur_m;
-
-    if use_cg_p {
-        for i in 0..n {
-            ws.cg_ap[i] = theta * ws.cg_p[i];
-        }
-    }
-
-    if !compact_ok || cur_m == 0 {
-        return;
-    }
-
-    for j in 0..cur_m {
-        let off = j * n;
-        let mut dy = 0.0_f64;
-        let mut ds = 0.0_f64;
-
-        for i in 0..n {
-            let vi = ws.cg_p[i];
-            dy += ws.y_hist[off + i] * vi;
-            ds += ws.s_hist[off + i] * vi;
-        }
-
-        ws.w_tmp[j] = dy;
-        ws.w_tmp[cur_m + j] = theta * ds;
-    }
-
-    mul_m_vec(cur_m, &ws.m_mat, &ws.w_tmp, &mut ws.m_tmp);
-
-    for j in 0..cur_m {
-        let off = j * n;
-        let my = ws.m_tmp[j];
-        let ms = theta * ws.m_tmp[cur_m + j];
-
-        for i in 0..n {
-            ws.cg_ap[i] -= ws.y_hist[off + i] * my + ws.s_hist[off + i] * ms;
-        }
-    }
-
-    let _ = k;
-}
-
-/// Byrd–Lu–Nocedal–Zhu Algorithm CP: exact Generalized Cauchy Point along the
-/// piecewise-linear projected gradient path $x(t) = P_{[l, u]}(x - t g)$.
-fn compute_generalized_cauchy_point(
-    n: usize,
-    cur_m: usize,
-    compact_ok: bool,
-    theta: f64,
-    bounds: &Bounds,
-    ws: &mut LbfgsBWorkspace,
-) {
-    let k = 2 * cur_m;
-    let lo = bounds.lower();
-    let hi = bounds.upper();
-    let mut n_pos_breaks = 0usize;
-
-    for i in 0..n {
-        let gi = ws.g[i];
-        let xi = ws.x[i];
-
-        let ti = if gi < 0.0 && hi[i].is_finite() {
-            (xi - hi[i]) / gi
-        } else if gi > 0.0 && lo[i].is_finite() {
-            (xi - lo[i]) / gi
-        } else if gi == 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-
-        ws.t_break[i] = ti.max(0.0);
-        ws.xc[i] = xi;
-
-        if ws.t_break[i] == 0.0 {
-            ws.d[i] = 0.0;
-        } else {
-            ws.d[i] = -gi;
-            ws.order[n_pos_breaks] = i;
-            n_pos_breaks += 1;
-        }
-    }
-
-    if n_pos_breaks == 0 {
-        return;
-    }
-
-    // Insertion/shell sort breakpoint indices by ascending t_break (zero allocations).
-    sort_indices_by_key(&mut ws.order[..n_pos_breaks], &ws.t_break);
-
-    ws.p_vec[..k].fill(0.0);
-    ws.c_vec[..k].fill(0.0);
-
-    if compact_ok && cur_m > 0 {
-        for j in 0..cur_m {
-            let off = j * n;
-            ws.p_vec[j] = dot_slice(&ws.y_hist[off..off + n], &ws.d[..n]);
-            ws.p_vec[cur_m + j] = theta * dot_slice(&ws.s_hist[off..off + n], &ws.d[..n]);
-        }
-    }
-
-    let mut f_prime = -dot_slice(&ws.d, &ws.d);
-    let mut f_double_prime = -theta * f_prime;
-
-    if compact_ok && cur_m > 0 {
-        mul_m_vec(cur_m, &ws.m_mat, &ws.p_vec, &mut ws.m_tmp);
-        f_double_prime -= dot_slice(&ws.p_vec[..k], &ws.m_tmp[..k]);
-    }
-
-    f_double_prime = f_double_prime.max(1e-30);
-
-    let mut dt_min = -f_prime / f_double_prime;
-    let mut t_old = 0.0_f64;
-    let mut idx = 0usize;
-
-    while idx < n_pos_breaks {
-        let b = ws.order[idx];
-        let t_cur = ws.t_break[b];
-        let dt = t_cur - t_old;
-
-        if dt_min < dt {
-            break;
-        }
-
-        // Advance to breakpoint t_cur and fix all variables tied at t_cur.
-        if dt > 0.0 && compact_ok && cur_m > 0 {
-            for j in 0..k {
-                ws.c_vec[j] += dt * ws.p_vec[j];
-            }
-        }
-
-        let mut j_idx = idx;
-
-        while j_idx < n_pos_breaks && (ws.t_break[ws.order[j_idx]] - t_cur).abs() <= 1e-15 {
-            let var = ws.order[j_idx];
-            let zb = if ws.d[var] > 0.0 { hi[var] } else { lo[var] };
-            let z_diff = zb - ws.x[var];
-            ws.xc[var] = zb;
-            ws.d[var] = 0.0;
-
-            let gb = ws.g[var];
-            let gb2 = gb * gb;
-            f_prime += dt * f_double_prime + gb2 + theta * gb * z_diff;
-            f_double_prime -= theta * gb2;
-
-            if compact_ok && cur_m > 0 {
-                for r in 0..cur_m {
-                    let off = r * n;
-                    ws.w_tmp[r] = ws.y_hist[off + var];
-                    ws.w_tmp[cur_m + r] = theta * ws.s_hist[off + var];
-                }
-
-                mul_m_vec(cur_m, &ws.m_mat, &ws.w_tmp, &mut ws.m_tmp);
-
-                let wb_m_c = dot_slice(&ws.m_tmp[..k], &ws.c_vec[..k]);
-                let wb_m_p = dot_slice(&ws.m_tmp[..k], &ws.p_vec[..k]);
-                let wb_m_wb = dot_slice(&ws.m_tmp[..k], &ws.w_tmp[..k]);
-
-                f_prime -= gb * wb_m_c;
-                f_double_prime -= 2.0 * gb * wb_m_p + gb2 * wb_m_wb;
-
-                for r in 0..k {
-                    ws.p_vec[r] += gb * ws.w_tmp[r];
-                }
-            }
-
-            j_idx += 1;
-        }
-
-        t_old = t_cur;
-        f_double_prime = f_double_prime.max(1e-30);
-        dt_min = if f_prime < 0.0 {
-            -f_prime / f_double_prime
-        } else {
-            0.0
-        };
-        idx = j_idx;
-    }
-
-    let dt_final = dt_min.max(0.0);
-    let t_star = t_old + dt_final;
-
-    for slot in &mut ws.order[idx..n_pos_breaks] {
-        let var = *slot;
-        ws.xc[var] = (ws.x[var] + t_star * ws.d[var]).clamp(lo[var], hi[var]);
-    }
-}
-
-/// Minimize the quadratic L-BFGS model over the free variables identified by
-/// the Generalized Cauchy Point using projected conjugate gradients inside `[l, u]`.
-fn subspace_minimize_projected_cg(
-    n: usize,
-    cur_m: usize,
-    compact_ok: bool,
-    theta: f64,
-    bounds: &Bounds,
-    ws: &mut LbfgsBWorkspace,
-) {
-    let lo = bounds.lower();
-    let hi = bounds.upper();
-
-    ws.cg_x[..n].copy_from_slice(&ws.xc[..n]);
-
-    let mut n_free = 0usize;
-
-    for i in 0..n {
-        let at_lo = lo[i].is_finite() && (ws.xc[i] - lo[i]).abs() <= 1e-14 * (1.0 + lo[i].abs());
-        let at_hi = hi[i].is_finite() && (hi[i] - ws.xc[i]).abs() <= 1e-14 * (1.0 + hi[i].abs());
-        let free = !at_lo && !at_hi;
-        ws.free_mask[i] = free;
-
-        if free {
-            n_free += 1;
-        }
-    }
-
-    if n_free == 0 {
-        return;
-    }
-
-    // If all variables are free and Cauchy point stayed strictly interior, try exact two-loop step first.
-    if n_free == n && cur_m > 0 {
-        two_loop_direction(n, cur_m, theta, ws);
-        let alpha_max = max_feasible_step(&ws.x, &ws.d, Some(bounds));
-
-        if alpha_max >= 1.0 && dot_slice(&ws.g, &ws.d) < 0.0 {
-            for i in 0..n {
-                ws.cg_x[i] = (ws.x[i] + ws.d[i]).clamp(lo[i], hi[i]);
-            }
-
-            return;
-        }
-    }
-
-    // Residual r = g + B_k (xc - x) restricted to the free set F.
-    for i in 0..n {
-        ws.cg_p[i] = ws.cg_x[i] - ws.x[i];
-    }
-
-    apply_compact_hessian(n, cur_m, compact_ok, theta, ws, true);
-
-    let mut r_norm_sq = 0.0_f64;
-
-    for i in 0..n {
-        if ws.free_mask[i] {
-            let ri = ws.g[i] + ws.cg_ap[i];
-            ws.cg_r[i] = ri;
-            ws.cg_p[i] = -ri;
-            r_norm_sq += ri * ri;
-        } else {
-            ws.cg_r[i] = 0.0;
-            ws.cg_p[i] = 0.0;
-        }
-    }
-
-    let r0_norm = r_norm_sq.sqrt();
-
-    if r0_norm <= 1e-14 {
-        return;
-    }
-
-    let tol_cg = (0.1 * r0_norm).min(r0_norm * r0_norm.sqrt()).max(1e-12);
-    let max_cg = n_free.min(40);
-
-    for _ in 0..max_cg {
-        apply_compact_hessian(n, cur_m, compact_ok, theta, ws, true);
-
-        let mut p_ap = 0.0_f64;
-
-        for i in 0..n {
-            if ws.free_mask[i] {
-                p_ap += ws.cg_p[i] * ws.cg_ap[i];
-            } else {
-                ws.cg_ap[i] = 0.0;
-            }
-        }
-
-        let alpha_bound = max_feasible_step(&ws.cg_x, &ws.cg_p, Some(bounds));
-
-        if p_ap <= 1e-30 {
-            // Non-positive curvature along CG direction: advance to boundary if finite.
-            if alpha_bound.is_finite() && alpha_bound > 0.0 {
-                for i in 0..n {
-                    if ws.free_mask[i] {
-                        ws.cg_x[i] = (ws.cg_x[i] + alpha_bound * ws.cg_p[i]).clamp(lo[i], hi[i]);
-                    }
-                }
-            }
-
-            break;
-        }
-
-        let alpha_cg = r_norm_sq / p_ap;
-
-        if alpha_cg >= alpha_bound {
-            for i in 0..n {
-                if ws.free_mask[i] {
-                    ws.cg_x[i] = (ws.cg_x[i] + alpha_bound * ws.cg_p[i]).clamp(lo[i], hi[i]);
-                }
-            }
-
-            break;
-        }
-
-        let mut r_new_norm_sq = 0.0_f64;
-
-        for i in 0..n {
-            if ws.free_mask[i] {
-                ws.cg_x[i] = (ws.cg_x[i] + alpha_cg * ws.cg_p[i]).clamp(lo[i], hi[i]);
-                ws.cg_r[i] += alpha_cg * ws.cg_ap[i];
-                r_new_norm_sq += ws.cg_r[i] * ws.cg_r[i];
-            }
-        }
-
-        if r_new_norm_sq.sqrt() <= tol_cg {
-            break;
-        }
-
-        let beta = r_new_norm_sq / r_norm_sq;
-
-        for i in 0..n {
-            if ws.free_mask[i] {
-                ws.cg_p[i] = -ws.cg_r[i] + beta * ws.cg_p[i];
-            }
-        }
-
-        r_norm_sq = r_new_norm_sq;
-    }
-
-    // Safety check: if subspace step somehow lost descent, keep Cauchy point.
-    let mut dir_dot = 0.0_f64;
-
-    for i in 0..n {
-        dir_dot += ws.g[i] * (ws.cg_x[i] - ws.x[i]);
-    }
-
-    if !dir_dot.is_finite() || dir_dot >= 0.0 {
-        ws.cg_x[..n].copy_from_slice(&ws.xc[..n]);
-    }
-}
-
-/// Nocedal–Wright strong Wolfe line search with zoom and box-bound ceiling `alpha_max`.
+/// Nocedal–Wright strong Wolfe line search with zoom, cached `(x_lo, g_lo)`,
+/// and box-bound ceiling `alpha_max` (zero redundant fallback evaluations!).
 #[allow(clippy::too_many_arguments)]
 fn strong_wolfe_line_search<P: Objective + ?Sized>(
     problem: &P,
@@ -1028,8 +623,13 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
     let mut alpha_prev = 0.0_f64;
     let mut f_prev = f0;
     let mut dg_prev = dg0;
+    ws.x_ls_prev[..n].copy_from_slice(&ws.x[..n]);
+    ws.g_ls_prev[..n].copy_from_slice(&ws.g[..n]);
+
     let mut alpha = alpha_init.clamp(1e-16, alpha_max);
     let mut ls_evals = 0usize;
+    let mut last_valid_f = f64::INFINITY;
+    let mut last_valid_alpha = 0.0_f64;
 
     while ls_evals < max_evals {
         for i in 0..n {
@@ -1062,9 +662,16 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
             continue;
         };
 
+        last_valid_f = f_cur;
+        last_valid_alpha = alpha;
+
         let dg_cur = dot_slice(&ws.g_trial, &ws.d);
 
         if f_cur > f0 + c1 * alpha * dg0 || (ls_evals > 1 && f_cur >= f_prev) {
+            // Bracket [alpha_prev, alpha]: cache lo = alpha_prev into (x_lo, g_lo).
+            ws.x_lo[..n].copy_from_slice(&ws.x_ls_prev[..n]);
+            ws.g_lo[..n].copy_from_slice(&ws.g_ls_prev[..n]);
+
             return zoom(
                 problem,
                 bounds,
@@ -1089,6 +696,10 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
         }
 
         if dg_cur >= 0.0 {
+            // Bracket [alpha, alpha_prev]: cache lo = alpha into (x_lo, g_lo).
+            ws.x_lo[..n].copy_from_slice(&ws.x_trial[..n]);
+            ws.g_lo[..n].copy_from_slice(&ws.g_trial[..n]);
+
             return zoom(
                 problem,
                 bounds,
@@ -1116,23 +727,18 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
         alpha_prev = alpha;
         f_prev = f_cur;
         dg_prev = dg_cur;
+        ws.x_ls_prev[..n].copy_from_slice(&ws.x_trial[..n]);
+        ws.g_ls_prev[..n].copy_from_slice(&ws.g_trial[..n]);
         alpha = (alpha * 2.0).min(alpha_max);
     }
 
-    // Fallback: accept the last point if it strictly improved f0.
-    let f_last = eval_value_and_grad(
-        problem,
-        &ws.x_trial,
-        bounds,
-        opts.fd_step,
-        &mut ws.fd_work,
-        &mut ws.g_trial,
-        evaluations,
-        gradient_evaluations,
-    )?;
-
-    if f_last < f0 {
-        Ok(Some((alpha, f_last)))
+    // Fallback: reuse already-evaluated (ws.x_trial, ws.g_trial, last_valid_f) with ZERO extra eval!
+    if last_valid_alpha > 0.0 && last_valid_f < f0 {
+        Ok(Some((last_valid_alpha, last_valid_f)))
+    } else if alpha_prev > 0.0 && f_prev < f0 {
+        ws.x_trial[..n].copy_from_slice(&ws.x_ls_prev[..n]);
+        ws.g_trial[..n].copy_from_slice(&ws.g_ls_prev[..n]);
+        Ok(Some((alpha_prev, f_prev)))
     } else {
         Ok(None)
     }
@@ -1207,30 +813,16 @@ fn zoom<P: Objective + ?Sized>(
             a_lo = a_j;
             f_lo = f_j;
             dg_lo = dg_j;
+            ws.x_lo[..n].copy_from_slice(&ws.x_trial[..n]);
+            ws.g_lo[..n].copy_from_slice(&ws.g_trial[..n]);
         }
     }
 
+    // Reuse cached (ws.x_lo, ws.g_lo) without re-evaluating objective/gradient!
     if a_lo > 0.0 && f_lo < f0 {
-        for i in 0..n {
-            let raw = ws.x[i] + a_lo * ws.d[i];
-            ws.x_trial[i] = match bounds {
-                Some(b) => raw.clamp(b.lower()[i], b.upper()[i]),
-                None => raw,
-            };
-        }
-
-        let f_best = eval_value_and_grad(
-            problem,
-            &ws.x_trial,
-            bounds,
-            opts.fd_step,
-            &mut ws.fd_work,
-            &mut ws.g_trial,
-            evaluations,
-            gradient_evaluations,
-        )?;
-
-        return Ok(Some((a_lo, f_best)));
+        ws.x_trial[..n].copy_from_slice(&ws.x_lo[..n]);
+        ws.g_trial[..n].copy_from_slice(&ws.g_lo[..n]);
+        return Ok(Some((a_lo, f_lo)));
     }
 
     Ok(None)
@@ -1271,14 +863,19 @@ fn cubic_safeguarded_step(
     0.5 * (a_lo + a_hi)
 }
 
-fn max_feasible_step(x: &[f64], d: &[f64], bounds: Option<&Bounds>) -> f64 {
+pub(super) fn max_feasible_step(x: &[f64], d: &[f64], bounds: Option<&Bounds>) -> f64 {
     let Some(b) = bounds else {
         return f64::INFINITY;
     };
 
+    max_feasible_step_with_idx(x, d, b).0
+}
+
+pub(super) fn max_feasible_step_with_idx(x: &[f64], d: &[f64], b: &Bounds) -> (f64, Option<usize>) {
     let lo = b.lower();
     let hi = b.upper();
     let mut alpha_max = f64::INFINITY;
+    let mut hit_idx = None;
 
     for i in 0..x.len() {
         let di = d[i];
@@ -1288,21 +885,23 @@ fn max_feasible_step(x: &[f64], d: &[f64], bounds: Option<&Bounds>) -> f64 {
 
             if step < alpha_max {
                 alpha_max = step;
+                hit_idx = Some(i);
             }
         } else if di < 0.0 && lo[i].is_finite() {
             let step = ((lo[i] - x[i]) / di).max(0.0);
 
             if step < alpha_max {
                 alpha_max = step;
+                hit_idx = Some(i);
             }
         }
     }
 
-    alpha_max
+    (alpha_max, hit_idx)
 }
 
 /// Zero-allocation in-place Shell sort on index slice keyed by `keys[idx]`.
-fn sort_indices_by_key(indices: &mut [usize], keys: &[f64]) {
+pub(super) fn sort_indices_by_key(indices: &mut [usize], keys: &[f64]) {
     let len = indices.len();
     let mut gap = len / 2;
 

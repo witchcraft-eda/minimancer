@@ -16,7 +16,10 @@ pub mod mobo;
 pub mod multifidelity;
 pub mod surrogate;
 
-pub use acquisition::{AcquisitionKind, AcquisitionOptOptions, maximize_acquisition};
+pub use acquisition::{
+    AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, maximize_acquisition,
+    maximize_acquisition_with_workspace,
+};
 pub use bo::{BayesianOptimizer, BoCheckpoint, BoOptions, TurboOptions};
 pub use cholesky_inc::IncrementalCholesky;
 pub use high_sigma::{
@@ -27,4 +30,6 @@ pub use high_sigma::{
 pub use minimancer_core as core;
 pub use mobo::{MoboCheckpoint, MoboOptions, MultiObjectiveBayesianOptimizer};
 pub use multifidelity::{MfBoCheckpoint, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions};
-pub use surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
+pub use surrogate::{
+    GpGradPrediction, IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace,
+};

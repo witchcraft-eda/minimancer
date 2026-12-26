@@ -21,7 +21,7 @@ use minimancer_core::{
     AskTellSolver, BestSolution, Bounds, Candidate, CounterRng, DesignSpace, Error, NoStop,
     Objective, Result, TerminationReason, TrialEvaluation, TrialStatus,
 };
-use minimancer_local::{LbfgsB, LbfgsBOptions};
+use minimancer_local::{LbfgsB, LbfgsBOptions, LbfgsBWorkspace};
 
 use crate::bo::{l2_dist_sq, sample_qmc_unit};
 use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
@@ -238,22 +238,31 @@ impl MultiFidelityBayesianOptimizer {
             None
         };
 
-        let low_var = sample_variance(&low_vals).clamp(1e-4, 1e6);
-        let high_var = sample_variance(&high_vals).clamp(1e-4, 1e6);
-        let k_low = if dim <= 12 {
-            GpKernel::ArdMatern52 {
-                length_scales: vec![0.4; dim],
-                variance: low_var,
-            }
+        let (k_low, k_disc, init_rho) = if let Some(ref prev_mf) = self.mf_model {
+            (
+                prev_mf.low_kernel().clone(),
+                prev_mf.discrepancy_kernel().clone(),
+                prev_mf.rho(),
+            )
         } else {
-            GpKernel::Matern52 {
-                length_scale: 0.4 * (dim as f64).sqrt().min(4.0),
-                variance: low_var,
-            }
-        };
-        let k_disc = GpKernel::Matern52 {
-            length_scale: 0.5,
-            variance: (0.2 * high_var).max(1e-4),
+            let low_var = sample_variance(&low_vals).clamp(1e-4, 1e6);
+            let high_var = sample_variance(&high_vals).clamp(1e-4, 1e6);
+            let k_low = if dim <= 12 {
+                GpKernel::ArdMatern52 {
+                    length_scales: vec![0.4; dim],
+                    variance: low_var,
+                }
+            } else {
+                GpKernel::Matern52 {
+                    length_scale: 0.4 * (dim as f64).sqrt().min(4.0),
+                    variance: low_var,
+                }
+            };
+            let k_disc = GpKernel::Matern52 {
+                length_scale: 0.5,
+                variance: (0.2 * high_var).max(1e-4),
+            };
+            (k_low, k_disc, 1.0)
         };
 
         let low_fobs = match &low_grads_vec {
@@ -292,11 +301,11 @@ impl MultiFidelityBayesianOptimizer {
             high_fobs,
             k_low.clone(),
             k_disc.clone(),
-            1.0,
+            init_rho,
             fit_opts,
         ) {
             Ok(model) => model,
-            Err(_) => MultiFidelityGek::fit(low_fobs, high_fobs, k_low.clone(), k_disc, 1.0)
+            Err(_) => MultiFidelityGek::fit(low_fobs, high_fobs, k_low.clone(), k_disc, init_rho)
                 .map_err(|_| Error::LinearAlgebra("MultiFidelityGek fit failed"))?,
         };
 
@@ -422,13 +431,16 @@ impl MultiFidelityBayesianOptimizer {
             .first()
             .cloned()
             .unwrap_or_else(|| (vec![0.5; dim], 0.0));
+        let mut lbfgs_ws = LbfgsBWorkspace::new(dim, 8)?;
 
         for (start, _) in top_high.iter().take(self.options.num_restarts.max(1)) {
-            if let Ok(res) = lbfgs.solve(&neg_ei_h, start, &NoStop) {
-                let score_h = (-res.value) / c_high;
+            if let Ok(summary) =
+                lbfgs.solve_in_place(&neg_ei_h, start, neg_ei_h.bounds(), &NoStop, &mut lbfgs_ws)
+            {
+                let score_h = (-summary.value) / c_high;
 
                 if score_h.is_finite() && score_h > best_high_cand.1 {
-                    best_high_cand = (res.x, score_h);
+                    best_high_cand = (lbfgs_ws.current_x().to_vec(), score_h);
                 }
             }
         }

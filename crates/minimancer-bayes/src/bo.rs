@@ -121,124 +121,27 @@ struct ObservedPoint {
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-enum KernelSnapshot {
-    SquaredExponential {
-        length_scale: f64,
-        variance: f64,
-    },
-    Matern32 {
-        length_scale: f64,
-        variance: f64,
-    },
-    Matern52 {
-        length_scale: f64,
-        variance: f64,
-    },
-    ArdSquaredExponential {
-        length_scales: Vec<f64>,
-        variance: f64,
-    },
-    ArdMatern32 {
-        length_scales: Vec<f64>,
-        variance: f64,
-    },
-    ArdMatern52 {
-        length_scales: Vec<f64>,
-        variance: f64,
-    },
+struct SurrogateSnapshot {
+    kernel: GpKernel,
+    value_noise: f64,
+    grad_noise: f64,
+    is_gek: bool,
 }
 
-impl KernelSnapshot {
-    fn from_kernel(kernel: &GpKernel) -> Self {
-        match kernel {
-            GpKernel::SquaredExponential {
-                length_scale,
-                variance,
-            } => Self::SquaredExponential {
-                length_scale: *length_scale,
-                variance: *variance,
+impl SurrogateSnapshot {
+    fn from_model(model: &SurrogateModel) -> Self {
+        match model {
+            SurrogateModel::Gp(gp) => Self {
+                kernel: gp.kernel().clone(),
+                value_noise: gp.noise_variance(),
+                grad_noise: 0.0,
+                is_gek: false,
             },
-            GpKernel::Matern32 {
-                length_scale,
-                variance,
-            } => Self::Matern32 {
-                length_scale: *length_scale,
-                variance: *variance,
-            },
-            GpKernel::Matern52 {
-                length_scale,
-                variance,
-            } => Self::Matern52 {
-                length_scale: *length_scale,
-                variance: *variance,
-            },
-            GpKernel::ArdSquaredExponential {
-                length_scales,
-                variance,
-            } => Self::ArdSquaredExponential {
-                length_scales: length_scales.clone(),
-                variance: *variance,
-            },
-            GpKernel::ArdMatern32 {
-                length_scales,
-                variance,
-            } => Self::ArdMatern32 {
-                length_scales: length_scales.clone(),
-                variance: *variance,
-            },
-            GpKernel::ArdMatern52 {
-                length_scales,
-                variance,
-            } => Self::ArdMatern52 {
-                length_scales: length_scales.clone(),
-                variance: *variance,
-            },
-        }
-    }
-
-    fn into_kernel(self) -> GpKernel {
-        match self {
-            Self::SquaredExponential {
-                length_scale,
-                variance,
-            } => GpKernel::SquaredExponential {
-                length_scale,
-                variance,
-            },
-            Self::Matern32 {
-                length_scale,
-                variance,
-            } => GpKernel::Matern32 {
-                length_scale,
-                variance,
-            },
-            Self::Matern52 {
-                length_scale,
-                variance,
-            } => GpKernel::Matern52 {
-                length_scale,
-                variance,
-            },
-            Self::ArdSquaredExponential {
-                length_scales,
-                variance,
-            } => GpKernel::ArdSquaredExponential {
-                length_scales,
-                variance,
-            },
-            Self::ArdMatern32 {
-                length_scales,
-                variance,
-            } => GpKernel::ArdMatern32 {
-                length_scales,
-                variance,
-            },
-            Self::ArdMatern52 {
-                length_scales,
-                variance,
-            } => GpKernel::ArdMatern52 {
-                length_scales,
-                variance,
+            SurrogateModel::Gek(gek) => Self {
+                kernel: gek.kernel().clone(),
+                value_noise: gek.value_noise(),
+                grad_noise: gek.grad_noise(),
+                is_gek: true,
             },
         }
     }
@@ -260,8 +163,8 @@ pub struct BoCheckpoint {
     best: Option<BestSolution>,
     turbo_state: Option<TurboState>,
     obs_since_refit: usize,
-    obj_kernel: Option<KernelSnapshot>,
-    constraint_kernels: Vec<KernelSnapshot>,
+    obj_surrogate: Option<SurrogateSnapshot>,
+    constraint_surrogates: Vec<SurrogateSnapshot>,
 }
 
 /// Gradient-Enhanced & Constrained Bayesian Optimizer (`GP`, `GEK`, `LogCEI`,
@@ -402,7 +305,11 @@ impl BayesianOptimizer {
             .map(|o| o.unit.as_slice())
             .collect();
         let vals: Vec<f64> = self.observations.iter().map(|o| o.value).collect();
-        let init_k = self.initial_kernel(&vals);
+        // Warm-start MLE from the previous fitted objective kernel when available!
+        let init_k = self
+            .obj_surrogate
+            .as_ref()
+            .map_or_else(|| self.initial_kernel(&vals), |s| s.kernel().clone());
         let reserve = n + 32;
         let fit_opts = GpFitOptions::default()
             .with_max_iters(40)
@@ -451,7 +358,13 @@ impl BayesianOptimizer {
 
         self.obj_surrogate = Some(obj_model);
 
-        // Fit independent GP surrogates for each hard inequality constraint g_j(x) <= 0.
+        // Fit independent GP surrogates for each hard inequality constraint g_j(x) <= 0,
+        // warm-starting each constraint's hyperparameters from its previous fit!
+        let prev_cons_kernels: Vec<GpKernel> = self
+            .constraint_surrogates
+            .iter()
+            .map(|s| s.kernel().clone())
+            .collect();
         self.constraint_surrogates.clear();
 
         for c_idx in 0..self.options.num_constraints {
@@ -460,7 +373,10 @@ impl BayesianOptimizer {
                 .iter()
                 .map(|o| o.constraints.get(c_idx).copied().unwrap_or(0.0))
                 .collect();
-            let c_k = self.initial_kernel(&c_vals);
+            let c_k = prev_cons_kernels
+                .get(c_idx)
+                .cloned()
+                .unwrap_or_else(|| self.initial_kernel(&c_vals));
             let c_gp = IncrementalGp::fit_mle(
                 &pts,
                 &c_vals,
@@ -473,84 +389,6 @@ impl BayesianOptimizer {
         }
 
         self.obs_since_refit = 0;
-        Ok(())
-    }
-
-    fn rebuild_surrogates_with_kernels(
-        &mut self,
-        obj_kernel: GpKernel,
-        constraint_kernels: Vec<GpKernel>,
-    ) -> Result<()> {
-        let n = self.observations.len();
-
-        if n < 2 {
-            return Ok(());
-        }
-
-        let pts: Vec<&[f64]> = self
-            .observations
-            .iter()
-            .map(|o| o.unit.as_slice())
-            .collect();
-        let vals: Vec<f64> = self.observations.iter().map(|o| o.value).collect();
-        let reserve = n + 32;
-        let all_have_grad =
-            self.options.use_gradients && self.observations.iter().all(|o| o.unit_grad.is_some());
-
-        let obj_model = if all_have_grad {
-            let grads: Vec<&[f64]> = self
-                .observations
-                .iter()
-                .map(|o| o.unit_grad.as_deref().expect("checked above"))
-                .collect();
-
-            match IncrementalGek::fit(
-                &pts,
-                &vals,
-                &grads,
-                obj_kernel.clone(),
-                self.options.value_noise,
-                self.options.grad_noise,
-                reserve,
-            ) {
-                Ok(gek) => SurrogateModel::Gek(gek),
-                Err(_) => SurrogateModel::Gp(IncrementalGp::fit(
-                    &pts,
-                    &vals,
-                    obj_kernel,
-                    self.options.value_noise.max(1e-6),
-                    reserve,
-                )?),
-            }
-        } else {
-            SurrogateModel::Gp(IncrementalGp::fit(
-                &pts,
-                &vals,
-                obj_kernel,
-                self.options.value_noise.max(1e-6),
-                reserve,
-            )?)
-        };
-
-        self.obj_surrogate = Some(obj_model);
-        self.constraint_surrogates.clear();
-
-        for (c_idx, c_k) in constraint_kernels.into_iter().enumerate() {
-            let c_vals: Vec<f64> = self
-                .observations
-                .iter()
-                .map(|o| o.constraints.get(c_idx).copied().unwrap_or(0.0))
-                .collect();
-            let c_gp = IncrementalGp::fit(
-                &pts,
-                &c_vals,
-                c_k,
-                self.options.value_noise.max(1e-6),
-                reserve,
-            )?;
-            self.constraint_surrogates.push(SurrogateModel::Gp(c_gp));
-        }
-
         Ok(())
     }
 
@@ -976,26 +814,19 @@ impl AskTellSolver for BayesianOptimizer {
             best: self.best.clone(),
             turbo_state: self.turbo_state.clone(),
             obs_since_refit: self.obs_since_refit,
-            obj_kernel: self
+            obj_surrogate: self
                 .obj_surrogate
                 .as_ref()
-                .map(|s| KernelSnapshot::from_kernel(s.kernel())),
-            constraint_kernels: self
+                .map(SurrogateSnapshot::from_model),
+            constraint_surrogates: self
                 .constraint_surrogates
                 .iter()
-                .map(|s| KernelSnapshot::from_kernel(s.kernel()))
+                .map(SurrogateSnapshot::from_model)
                 .collect(),
         }
     }
 
     fn from_checkpoint(cp: Self::Checkpoint) -> Result<Self> {
-        let obj_kernel = cp.obj_kernel.map(KernelSnapshot::into_kernel);
-        let constraint_kernels: Vec<GpKernel> = cp
-            .constraint_kernels
-            .into_iter()
-            .map(KernelSnapshot::into_kernel)
-            .collect();
-
         let mut bo = Self {
             space: cp.space,
             options: cp.options,
@@ -1014,10 +845,56 @@ impl AskTellSolver for BayesianOptimizer {
         };
 
         if bo.observations.len() >= 2 && bo.init_queue.is_empty() {
-            if let Some(k) = obj_kernel
-                && constraint_kernels.len() == bo.options.num_constraints
-            {
-                bo.rebuild_surrogates_with_kernels(k, constraint_kernels)?;
+            if let Some(snap) = cp.obj_surrogate {
+                let n = bo.observations.len();
+                let reserve = n + 32;
+                let pts: Vec<&[f64]> = bo.observations.iter().map(|o| o.unit.as_slice()).collect();
+                let vals: Vec<f64> = bo.observations.iter().map(|o| o.value).collect();
+                let all_have_grad = bo.observations.iter().all(|o| o.unit_grad.is_some());
+
+                let obj_model = if snap.is_gek && all_have_grad {
+                    let grads: Vec<&[f64]> = bo
+                        .observations
+                        .iter()
+                        .map(|o| o.unit_grad.as_deref().expect("checked above"))
+                        .collect();
+
+                    SurrogateModel::Gek(IncrementalGek::fit(
+                        &pts,
+                        &vals,
+                        &grads,
+                        snap.kernel,
+                        snap.value_noise,
+                        snap.grad_noise,
+                        reserve,
+                    )?)
+                } else {
+                    SurrogateModel::Gp(IncrementalGp::fit(
+                        &pts,
+                        &vals,
+                        snap.kernel,
+                        snap.value_noise,
+                        reserve,
+                    )?)
+                };
+
+                bo.obj_surrogate = Some(obj_model);
+
+                for (c_idx, c_snap) in cp.constraint_surrogates.into_iter().enumerate() {
+                    let c_vals: Vec<f64> = bo
+                        .observations
+                        .iter()
+                        .map(|o| o.constraints.get(c_idx).copied().unwrap_or(0.0))
+                        .collect();
+                    let c_gp = IncrementalGp::fit(
+                        &pts,
+                        &c_vals,
+                        c_snap.kernel,
+                        c_snap.value_noise,
+                        reserve,
+                    )?;
+                    bo.constraint_surrogates.push(SurrogateModel::Gp(c_gp));
+                }
             } else {
                 bo.fit_all_surrogates()?;
             }

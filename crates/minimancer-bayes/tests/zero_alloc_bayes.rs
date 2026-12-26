@@ -9,9 +9,11 @@ use broomstick_interpolation::GpKernel;
 use broomstick_stats::acquisition::ActiveLearningCriterion;
 use broomstick_stats::qmc::OwenSobol;
 use minimancer_bayes::{
-    HighSigmaScreenWorkspace, IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateModel,
-    SurrogateWorkspace, screen_gp_pool_with_workspace,
+    AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, HighSigmaScreenWorkspace,
+    IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace,
+    maximize_acquisition_with_workspace, screen_gp_pool_with_workspace,
 };
+use minimancer_core::Bounds;
 
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
@@ -132,8 +134,57 @@ fn incremental_cholesky_and_surrogate_hot_loops_perform_zero_heap_allocations() 
 
     assert!(gek_pred.mean.is_finite() && gek_pred.variance >= 0.0);
 
-    // Zero-allocation high-sigma streaming surrogate screening (100,000 Gaussian samples)!
+    // Zero-allocation GP & GEK predict_with_gradient_with_workspace!
+    let gp_grad_pred = assert_zero_allocs(
+        "IncrementalGp::predict_with_gradient_with_workspace",
+        || {
+            gp.predict_with_gradient_with_workspace(&q, &mut ws)
+                .unwrap()
+        },
+    );
+    assert!(gp_grad_pred.mean.is_finite() && ws.mean_grad(2)[0].is_finite());
+
+    let gek_grad_pred = assert_zero_allocs(
+        "IncrementalGek::predict_with_gradient_with_workspace",
+        || {
+            gek.predict_with_gradient_with_workspace(&q, &mut ws)
+                .unwrap()
+        },
+    );
+    assert!(gek_grad_pred.mean.is_finite() && ws.std_dev_grad(2)[1].is_finite());
+
+    // Zero-allocation multi-start L-BFGS-B acquisition maximization!
     let surr = SurrogateModel::Gp(gp);
+    let bounds = Bounds::new(vec![0.0, 0.0], vec![1.0, 1.0]).unwrap();
+    let mut acq_ws = AcquisitionWorkspace::with_capacity(2, 64, 0, 6).unwrap();
+    let mut acq_qmc = OwenSobol::new(2, 42).unwrap();
+    let acq_opts = AcquisitionOptOptions {
+        num_screen_samples: 128,
+        num_restarts: 4,
+        lbfgs_max_iters: 25,
+    };
+
+    let best_acq = assert_zero_allocs(
+        "maximize_acquisition_with_workspace (LogEI + L-BFGS-B)",
+        || {
+            maximize_acquisition_with_workspace(
+                &surr,
+                &[],
+                Some(0.25),
+                AcquisitionKind::default(),
+                &bounds,
+                &[],
+                acq_opts,
+                42,
+                Some(&mut acq_qmc),
+                &mut acq_ws,
+            )
+            .unwrap()
+        },
+    );
+    assert!(best_acq.is_finite() && acq_ws.best_x().len() == 2);
+
+    // Zero-allocation high-sigma streaming surrogate screening (100,000 Gaussian samples)!
     let mut screen_ws = HighSigmaScreenWorkspace::with_capacity(64, 2, 64, 8);
     let mut qmc = OwenSobol::new(2, 99).unwrap();
 

@@ -1,5 +1,8 @@
 //! `BOBYQA`-style quadratic trust-region interpolation solver (Powell 2009)
-//! for noisy, black-box, and non-differentiable box-constrained objectives.
+//! featuring $O((n_{\text{pt}} + n)^2)$ rank-2 inverse-KKT updates (with
+//! drift-checked `PivotedLdlt` fallback), poise-weighted point replacement,
+//! zero-allocation trust-region `ALTMOV` Lagrange geometry refresh, and
+//! active-set `TRSBOX` trust-region conjugate gradients.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,7 +10,13 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
-use gemmstone_core::{Executor, MemBuffer, MemStack, Side, StackReq};
+mod model;
+
+use self::model::{
+    altmov_geometry_refresh, rebuild_kkt_and_model, replace_point_and_update_model_from_alt,
+    select_poise_weighted_replacement, shift_model_center,
+};
+use gemmstone_core::{MemBuffer, StackReq};
 use gemmstone_dense::{Col, Mat, PivotedLdltWorkspace};
 use minimancer_core::{
     Bounds, Error, Objective, OptimizationResult, Result, StopSignal, TerminationReason,
@@ -41,28 +50,47 @@ impl Default for BobyqaOptions {
     }
 }
 
-/// Reusable buffers for [`Bobyqa`] quadratic model fitting and trust-region subproblems.
+/// Reusable buffers for [`Bobyqa`] quadratic model fitting, $O((n_{\text{pt}} + n)^2)$
+/// inverse-KKT updates, and active-set `TRSBOX` trust-region subproblems.
 pub struct BobyqaWorkspace {
-    dim: usize,
-    npt: usize,
-    points: Vec<f64>,
-    f_vals: Vec<f64>,
-    x_base: Vec<f64>,
-    x_center: Vec<f64>,
-    x_opt: Vec<f64>,
-    x_trial: Vec<f64>,
-    g_model: Vec<f64>,
-    h_model: Vec<f64>,
-    s_step: Vec<f64>,
-    kkt_mat: Mat<f64>,
-    kkt_rhs: Col<f64>,
-    ldlt_ws: PivotedLdltWorkspace,
-    scratch: MemBuffer,
-    cg_g: Vec<f64>,
-    cg_r: Vec<f64>,
-    cg_p: Vec<f64>,
-    cg_hp: Vec<f64>,
-    cg_s: Vec<f64>,
+    pub(super) dim: usize,
+    pub(super) npt: usize,
+    pub(super) kkt_dim: usize,
+    pub(super) points: Vec<f64>,
+    pub(super) f_vals: Vec<f64>,
+    pub(super) x_base: Vec<f64>,
+    pub(super) x_base_ref: Vec<f64>,
+    pub(super) kkt_scale: f64,
+    pub(super) kkt_valid: bool,
+    pub(super) updates_since_refactor: usize,
+    pub(super) x_center: Vec<f64>,
+    pub(super) x_opt: Vec<f64>,
+    pub(super) x_trial: Vec<f64>,
+    pub(super) g_model: Vec<f64>,
+    pub(super) h_model: Vec<f64>,
+    pub(super) s_step: Vec<f64>,
+    pub(super) kkt_mat: Mat<f64>,
+    pub(super) kkt_rhs: Col<f64>,
+    pub(super) kkt_inv: Vec<f64>,
+    pub(super) ldlt_ws: PivotedLdltWorkspace,
+    pub(super) scratch: MemBuffer,
+    // Rank-2 inverse-KKT & Lagrange evaluation scratch (zero warm allocations).
+    pub(super) v_vec: Vec<f64>,
+    pub(super) u_vec: Vec<f64>,
+    pub(super) h_col: Vec<f64>,
+    pub(super) w_col: Vec<f64>,
+    pub(super) l_vals: Vec<f64>,
+    pub(super) delta_h: Vec<f64>,
+    pub(super) alt_cand: Vec<f64>,
+    pub(super) alt_best: Vec<f64>,
+    pub(super) alt_grad: Vec<f64>,
+    // TRSBOX active-set CG scratch.
+    pub(super) cg_fixed: Vec<bool>,
+    pub(super) cg_g: Vec<f64>,
+    pub(super) cg_r: Vec<f64>,
+    pub(super) cg_p: Vec<f64>,
+    pub(super) cg_hp: Vec<f64>,
+    pub(super) cg_s: Vec<f64>,
 }
 
 impl BobyqaWorkspace {
@@ -89,9 +117,14 @@ impl BobyqaWorkspace {
         Ok(Self {
             dim,
             npt,
+            kkt_dim,
             points: vec![0.0_f64; npt * dim],
             f_vals: vec![0.0_f64; npt],
             x_base: vec![0.0_f64; dim],
+            x_base_ref: vec![0.0_f64; dim],
+            kkt_scale: 1.0,
+            kkt_valid: false,
+            updates_since_refactor: 0,
             x_center: vec![0.0_f64; dim],
             x_opt: vec![0.0_f64; dim],
             x_trial: vec![0.0_f64; dim],
@@ -100,8 +133,19 @@ impl BobyqaWorkspace {
             s_step: vec![0.0_f64; dim],
             kkt_mat: Mat::<f64>::zeros(kkt_dim, kkt_dim),
             kkt_rhs: Col::<f64>::zeros(kkt_dim),
+            kkt_inv: vec![0.0_f64; kkt_dim * kkt_dim],
             ldlt_ws: PivotedLdltWorkspace::new(),
             scratch: MemBuffer::new(StackReq::EMPTY),
+            v_vec: vec![0.0_f64; kkt_dim],
+            u_vec: vec![0.0_f64; kkt_dim],
+            h_col: vec![0.0_f64; kkt_dim],
+            w_col: vec![0.0_f64; kkt_dim],
+            l_vals: vec![0.0_f64; npt],
+            delta_h: vec![0.0_f64; dim * dim],
+            alt_cand: vec![0.0_f64; dim],
+            alt_best: vec![0.0_f64; dim],
+            alt_grad: vec![0.0_f64; dim],
+            cg_fixed: vec![false; dim],
             cg_g: vec![0.0_f64; dim],
             cg_r: vec![0.0_f64; dim],
             cg_p: vec![0.0_f64; dim],
@@ -275,12 +319,11 @@ impl Bobyqa {
 
         ws.h_model.fill(0.0);
         ws.g_model.fill(0.0);
-        let _ = update_min_frobenius_model(&mut ws, k_best, rho);
+        let _ = rebuild_kkt_and_model(&mut ws, k_best, rho);
 
         let mut iterations = 0usize;
         let mut termination = TerminationReason::BudgetExhausted;
         let mut consec_reject = 0usize;
-        let mut geom_axis = 0usize;
 
         while iterations < self.options.max_iterations && evaluations < self.options.max_evaluations
         {
@@ -298,7 +341,7 @@ impl Bobyqa {
             // Shift model gradient to current x_opt if center moved.
             shift_model_center(&mut ws, k_best);
 
-            let pred_red = solve_box_trust_region_cg(&mut ws, bounds, delta);
+            let pred_red = solve_box_trust_region_trsbox(&mut ws, bounds, delta);
             let s_norm = l2_norm(&ws.s_step);
 
             if s_norm < 0.5 * rho {
@@ -306,25 +349,20 @@ impl Bobyqa {
                     farthest_point_index(&ws, k_best, (2.0 * delta).max(2.5 * rho))
                 {
                     if evaluations < self.options.max_evaluations {
-                        geometry_refresh_point(
-                            &mut ws,
-                            k_best,
-                            far_idx,
-                            rho,
-                            bounds,
-                            &mut geom_axis,
-                        );
-                        let off = far_idx * n;
+                        let refresh_rad = (0.5 * delta).max(rho);
+                        altmov_geometry_refresh(&mut ws, k_best, far_idx, refresh_rad, bounds);
 
-                        if let Ok(fv) = problem.eval(&ws.points[off..off + n]) {
-                            ws.f_vals[far_idx] = fv;
+                        if let Ok(fv) = problem.eval(&ws.alt_best) {
                             evaluations += 1;
-
-                            if fv < ws.f_vals[k_best] {
-                                k_best = far_idx;
-                            }
-
-                            let _ = update_min_frobenius_model(&mut ws, k_best, rho);
+                            let new_k_best = if fv < ws.f_vals[k_best] {
+                                far_idx
+                            } else {
+                                k_best
+                            };
+                            let _ = replace_point_and_update_model_from_alt(
+                                &mut ws, far_idx, fv, k_best, new_k_best, rho,
+                            );
+                            k_best = new_k_best;
                         }
                     }
                 } else if rho <= rho_end {
@@ -368,8 +406,9 @@ impl Bobyqa {
                 delta = (2.0 * s_norm).max(delta).max(rho);
             }
 
-            // Decide which interpolation point to replace: prefer the point farthest from x_opt.
-            let replace_idx = select_replacement_index(&ws, k_best);
+            // Powell poise-weighted replacement index:
+            //   argmax_{t != k_best} max(1, ||y_t - x_opt||^2 / delta^2)^2 * |l_t(x_trial)|.
+            let replace_idx = select_poise_weighted_replacement(&mut ws, k_best, delta);
             let old_dist2 = dist_sq_to_point(&ws, replace_idx, &ws.x_opt);
             let trial_dist2 = dist_sq_slices(&ws.x_trial, &ws.x_opt);
 
@@ -378,18 +417,25 @@ impl Bobyqa {
             let mut fit_ok = true;
 
             if should_insert {
-                let rep_off = replace_idx * n;
-                ws.points[rep_off..rep_off + n].copy_from_slice(&ws.x_trial);
-                ws.f_vals[replace_idx] = f_trial;
-
-                if f_trial < f_opt {
-                    k_best = replace_idx;
+                let new_k_best = if f_trial < f_opt {
                     consec_reject = 0;
+                    replace_idx
                 } else {
                     consec_reject += 1;
-                }
+                    k_best
+                };
 
-                fit_ok = update_min_frobenius_model(&mut ws, k_best, rho);
+                // Copy trial point without allocation by passing via alt_best buffer.
+                ws.alt_best.copy_from_slice(&ws.x_trial);
+                fit_ok = replace_point_and_update_model_from_alt(
+                    &mut ws,
+                    replace_idx,
+                    f_trial,
+                    k_best,
+                    new_k_best,
+                    rho,
+                );
+                k_best = new_k_best;
             } else {
                 consec_reject += 1;
             }
@@ -397,25 +443,20 @@ impl Bobyqa {
             if !fit_ok || consec_reject > n {
                 if let Some(far_idx) = farthest_point_index(&ws, k_best, 2.0 * rho) {
                     if evaluations < self.options.max_evaluations {
-                        geometry_refresh_point(
-                            &mut ws,
-                            k_best,
-                            far_idx,
-                            rho,
-                            bounds,
-                            &mut geom_axis,
-                        );
-                        let off = far_idx * n;
+                        let refresh_rad = (0.5 * delta).max(rho);
+                        altmov_geometry_refresh(&mut ws, k_best, far_idx, refresh_rad, bounds);
 
-                        if let Ok(fv) = problem.eval(&ws.points[off..off + n]) {
-                            ws.f_vals[far_idx] = fv;
+                        if let Ok(fv) = problem.eval(&ws.alt_best) {
                             evaluations += 1;
-
-                            if fv < ws.f_vals[k_best] {
-                                k_best = far_idx;
-                            }
-
-                            let _ = update_min_frobenius_model(&mut ws, k_best, rho);
+                            let new_k_best = if fv < ws.f_vals[k_best] {
+                                far_idx
+                            } else {
+                                k_best
+                            };
+                            let _ = replace_point_and_update_model_from_alt(
+                                &mut ws, far_idx, fv, k_best, new_k_best, rho,
+                            );
+                            k_best = new_k_best;
                         }
                     }
 
@@ -448,173 +489,6 @@ impl Bobyqa {
             termination,
         })
     }
-}
-
-fn shift_model_center(ws: &mut BobyqaWorkspace, k_best: usize) {
-    let n = ws.dim;
-    let best_off = k_best * n;
-    let mut moved = false;
-
-    for i in 0..n {
-        if (ws.points[best_off + i] - ws.x_center[i]).abs() > 0.0 {
-            moved = true;
-            break;
-        }
-    }
-
-    if !moved {
-        return;
-    }
-
-    // g_new = g_old + H * (x_new - x_old), H unchanged.
-    for r in 0..n {
-        let mut h_d = 0.0_f64;
-
-        for c in 0..n {
-            let dc = ws.points[best_off + c] - ws.x_center[c];
-            h_d += ws.h_model[r * n + c] * dc;
-        }
-
-        ws.g_model[r] += h_d;
-    }
-
-    ws.x_center
-        .copy_from_slice(&ws.points[best_off..best_off + n]);
-}
-
-/// Powell's incremental minimum-Frobenius-norm quadratic update:
-/// finds $\Delta Q(s) = \Delta c + \Delta g^\top s + \frac{1}{2} s^\top \Delta H s$
-/// minimizing $\|\Delta H\|_F^2$ subject to $Q_{\text{old}}(y_i) + \Delta Q(y_i - x_{\text{opt}}) = f_i$.
-fn update_min_frobenius_model(ws: &mut BobyqaWorkspace, k_best: usize, rho: f64) -> bool {
-    shift_model_center(ws, k_best);
-
-    let n = ws.dim;
-    let npt = ws.npt;
-    let kkt_dim = npt + n + 1;
-    let best_off = k_best * n;
-    let f_opt = ws.f_vals[k_best];
-
-    // Characteristic radius scale across interpolation set for well-conditioned KKT solve.
-    let mut max_r2 = rho * rho;
-
-    for i in 0..npt {
-        let d2 = dist_sq_to_point(ws, i, &ws.x_center);
-
-        if d2 > max_r2 {
-            max_r2 = d2;
-        }
-    }
-
-    let scale = max_r2.sqrt().max(1e-8);
-    let inv_scale = 1.0 / scale;
-
-    for c in 0..kkt_dim {
-        for r in c..kkt_dim {
-            ws.kkt_mat[(r, c)] = 0.0;
-        }
-    }
-
-    for i in 0..npt {
-        let pi = &ws.points[i * n..(i + 1) * n];
-
-        for j in 0..=i {
-            let pj = &ws.points[j * n..(j + 1) * n];
-            let mut dot = 0.0_f64;
-
-            for d in 0..n {
-                let si = (pi[d] - ws.points[best_off + d]) * inv_scale;
-                let sj = (pj[d] - ws.points[best_off + d]) * inv_scale;
-                dot += si * sj;
-            }
-
-            ws.kkt_mat[(i, j)] = 0.5 * dot * dot;
-        }
-
-        ws.kkt_mat[(i, i)] += 1e-13;
-        ws.kkt_mat[(npt, i)] = 1.0;
-
-        for d in 0..n {
-            ws.kkt_mat[(npt + 1 + d, i)] = (pi[d] - ws.points[best_off + d]) * inv_scale;
-        }
-
-        // Residual r_i = f_i - Q_old(y_i) preserves existing Hessian curvature!
-        let mut q_old = f_opt;
-
-        for r in 0..n {
-            let sr = pi[r] - ws.points[best_off + r];
-            let mut hs_r = 0.0_f64;
-
-            for c in 0..n {
-                let sc = pi[c] - ws.points[best_off + c];
-                hs_r += ws.h_model[r * n + c] * sc;
-            }
-
-            q_old += ws.g_model[r] * sr + 0.5 * sr * hs_r;
-        }
-
-        ws.kkt_rhs[i] = ws.f_vals[i] - q_old;
-    }
-
-    for r in npt..kkt_dim {
-        ws.kkt_rhs[r] = 0.0;
-    }
-
-    let factor_res = ws.ldlt_ws.factor(
-        ws.kkt_mat.view(),
-        Side::Lower,
-        (Executor::Seq, MemStack::new(&mut ws.scratch)),
-    );
-
-    let Ok(factor) = factor_res else {
-        return false;
-    };
-
-    if factor
-        .solve_in_place(ws.kkt_rhs.view_mut().into_matrix())
-        .is_err()
-    {
-        return false;
-    }
-
-    for d in 0..n {
-        let dgd = ws.kkt_rhs[npt + 1 + d] * inv_scale;
-
-        if !dgd.is_finite() {
-            return false;
-        }
-
-        ws.g_model[d] += dgd;
-    }
-
-    let inv_scale2 = inv_scale * inv_scale;
-
-    for i in 0..npt {
-        let lam = ws.kkt_rhs[i];
-
-        if !lam.is_finite() {
-            return false;
-        }
-
-        let off = i * n;
-
-        for r in 0..n {
-            let sr = (ws.points[off + r] - ws.points[best_off + r]) * inv_scale;
-            let coeff = lam * sr * inv_scale2;
-
-            for c in 0..=r {
-                let sc = (ws.points[off + c] - ws.points[best_off + c]) * inv_scale;
-                ws.h_model[r * n + c] += coeff * sc;
-            }
-        }
-    }
-
-    for r in 0..n {
-        for c in 0..r {
-            ws.h_model[c * n + r] = ws.h_model[r * n + c];
-        }
-    }
-
-    true
 }
 
 fn feasible_axis_step(x: f64, rho: f64, bounds: Option<&Bounds>, j: usize) -> f64 {
@@ -659,11 +533,22 @@ fn opposite_axis_step(x: f64, first_step: f64, rho: f64, bounds: Option<&Bounds>
     }
 }
 
-/// Projected Steihaug–Toint truncated CG solving
+/// Active-set `TRSBOX` trust-region conjugate gradients solving
 /// `min_{||s||_2 <= delta, l <= x_opt + s <= u} g^T s + 0.5 s^T H s`.
-fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, delta: f64) -> f64 {
+///
+/// Whenever a step hits a box bound strictly inside the trust-region ball
+/// (`alpha_box < alpha_tr`), advances to the bound, freezes the newly binding
+/// coordinate, projects the updated residual onto the remaining free face, and
+/// continues CG until hitting the trust-region ball or converging on the face!
+fn solve_box_trust_region_trsbox(
+    ws: &mut BobyqaWorkspace,
+    bounds: Option<&Bounds>,
+    delta: f64,
+) -> f64 {
     let n = ws.dim;
     ws.cg_s.fill(0.0);
+
+    let mut n_free = 0usize;
 
     for i in 0..n {
         let gi = ws.g_model[i];
@@ -674,42 +559,85 @@ fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, 
             }
             None => false,
         };
-        ws.cg_g[i] = if blocked { 0.0 } else { gi };
-        ws.cg_r[i] = ws.cg_g[i];
-        ws.cg_p[i] = -ws.cg_r[i];
+        ws.cg_fixed[i] = blocked;
+
+        if blocked {
+            ws.cg_g[i] = 0.0;
+            ws.cg_r[i] = 0.0;
+            ws.cg_p[i] = 0.0;
+        } else {
+            ws.cg_g[i] = gi;
+            ws.cg_r[i] = gi;
+            ws.cg_p[i] = -gi;
+            n_free += 1;
+        }
     }
 
     let mut r_sq: f64 = ws.cg_r.iter().map(|v| v * v).sum();
 
-    if r_sq <= 1e-30 {
+    if r_sq <= 1e-30 || n_free == 0 {
         ws.s_step.fill(0.0);
         return 0.0;
     }
 
     let delta2 = delta * delta;
     let tol_sq = (1e-8 * r_sq).max(1e-26);
+    let max_iters = (3 * n).max(16);
 
-    for _ in 0..(2 * n).max(10) {
+    for _ in 0..max_iters {
+        if n_free == 0 || r_sq <= tol_sq {
+            break;
+        }
+
         for r in 0..n {
+            if ws.cg_fixed[r] {
+                ws.cg_hp[r] = 0.0;
+                continue;
+            }
+
             let mut acc = 0.0_f64;
 
             for c in 0..n {
-                acc += ws.h_model[r * n + c] * ws.cg_p[c];
+                if !ws.cg_fixed[c] {
+                    acc += ws.h_model[r * n + c] * ws.cg_p[c];
+                }
             }
 
             ws.cg_hp[r] = acc;
         }
 
-        let p_hp: f64 = ws.cg_p.iter().zip(&ws.cg_hp).map(|(&a, &b)| a * b).sum();
+        let mut p_hp = 0.0_f64;
+
+        for i in 0..n {
+            if !ws.cg_fixed[i] {
+                p_hp += ws.cg_p[i] * ws.cg_hp[i];
+            }
+        }
 
         let alpha_tr = step_to_trust_ball(&ws.cg_s, &ws.cg_p, delta2);
-        let alpha_box = step_to_box(&ws.x_opt, &ws.cg_s, &ws.cg_p, bounds);
-        let alpha_lim = alpha_tr.min(alpha_box);
+        let (alpha_box, hit_idx) = step_to_box_with_idx(&ws.x_opt, &ws.cg_s, &ws.cg_p, bounds);
 
         if p_hp <= 1e-30 {
+            if alpha_box < alpha_tr && alpha_box.is_finite() && alpha_box > 0.0 {
+                for i in 0..n {
+                    if !ws.cg_fixed[i] {
+                        ws.cg_s[i] += alpha_box * ws.cg_p[i];
+                    }
+                }
+
+                if let Some(hv) = hit_idx {
+                    freeze_and_restart_trsbox(ws, bounds, hv, &mut n_free, &mut r_sq);
+                    continue;
+                }
+            }
+
+            let alpha_lim = alpha_tr.min(alpha_box);
+
             if alpha_lim.is_finite() && alpha_lim > 0.0 {
                 for i in 0..n {
-                    ws.cg_s[i] += alpha_lim * ws.cg_p[i];
+                    if !ws.cg_fixed[i] {
+                        ws.cg_s[i] += alpha_lim * ws.cg_p[i];
+                    }
                 }
             }
 
@@ -718,10 +646,29 @@ fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, 
 
         let alpha = r_sq / p_hp;
 
-        if alpha >= alpha_lim {
-            if alpha_lim.is_finite() && alpha_lim > 0.0 {
+        if alpha_box < alpha && alpha_box < alpha_tr && alpha_box.is_finite() {
+            if alpha_box > 0.0 {
                 for i in 0..n {
-                    ws.cg_s[i] += alpha_lim * ws.cg_p[i];
+                    if !ws.cg_fixed[i] {
+                        ws.cg_s[i] += alpha_box * ws.cg_p[i];
+                    }
+                }
+            }
+
+            if let Some(hv) = hit_idx {
+                freeze_and_restart_trsbox(ws, bounds, hv, &mut n_free, &mut r_sq);
+                continue;
+            }
+
+            break;
+        }
+
+        if alpha >= alpha_tr {
+            if alpha_tr.is_finite() && alpha_tr > 0.0 {
+                for i in 0..n {
+                    if !ws.cg_fixed[i] {
+                        ws.cg_s[i] += alpha_tr * ws.cg_p[i];
+                    }
                 }
             }
 
@@ -731,9 +678,11 @@ fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, 
         let mut r_new_sq = 0.0_f64;
 
         for i in 0..n {
-            ws.cg_s[i] += alpha * ws.cg_p[i];
-            ws.cg_r[i] += alpha * ws.cg_hp[i];
-            r_new_sq += ws.cg_r[i] * ws.cg_r[i];
+            if !ws.cg_fixed[i] {
+                ws.cg_s[i] += alpha * ws.cg_p[i];
+                ws.cg_r[i] += alpha * ws.cg_hp[i];
+                r_new_sq += ws.cg_r[i] * ws.cg_r[i];
+            }
         }
 
         if r_new_sq <= tol_sq {
@@ -743,7 +692,9 @@ fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, 
         let beta = r_new_sq / r_sq;
 
         for i in 0..n {
-            ws.cg_p[i] = -ws.cg_r[i] + beta * ws.cg_p[i];
+            if !ws.cg_fixed[i] {
+                ws.cg_p[i] = -ws.cg_r[i] + beta * ws.cg_p[i];
+            }
         }
 
         r_sq = r_new_sq;
@@ -772,6 +723,51 @@ fn solve_box_trust_region_cg(ws: &mut BobyqaWorkspace, bounds: Option<&Bounds>, 
     (-q_val).max(0.0)
 }
 
+fn freeze_and_restart_trsbox(
+    ws: &mut BobyqaWorkspace,
+    bounds: Option<&Bounds>,
+    hit_var: usize,
+    n_free: &mut usize,
+    r_sq: &mut f64,
+) {
+    let n = ws.dim;
+
+    if let Some(b) = bounds {
+        ws.cg_s[hit_var] = (ws.x_opt[hit_var] + ws.cg_s[hit_var])
+            .clamp(b.lower()[hit_var], b.upper()[hit_var])
+            - ws.x_opt[hit_var];
+    }
+
+    if !ws.cg_fixed[hit_var] {
+        ws.cg_fixed[hit_var] = true;
+        *n_free = n_free.saturating_sub(1);
+    }
+
+    // Recompute exact model gradient r = g + H * s on remaining free subspace and restart CG!
+    let mut new_r_sq = 0.0_f64;
+
+    for r in 0..n {
+        if ws.cg_fixed[r] {
+            ws.cg_r[r] = 0.0;
+            ws.cg_p[r] = 0.0;
+            continue;
+        }
+
+        let mut hs_r = 0.0_f64;
+
+        for c in 0..n {
+            hs_r += ws.h_model[r * n + c] * ws.cg_s[c];
+        }
+
+        let ri = ws.g_model[r] + hs_r;
+        ws.cg_r[r] = ri;
+        ws.cg_p[r] = -ri;
+        new_r_sq += ri * ri;
+    }
+
+    *r_sq = new_r_sq;
+}
+
 fn step_to_trust_ball(s: &[f64], p: &[f64], delta2: f64) -> f64 {
     let mut ss = 0.0_f64;
     let mut sp = 0.0_f64;
@@ -791,47 +787,43 @@ fn step_to_trust_ball(s: &[f64], p: &[f64], delta2: f64) -> f64 {
     ((-sp + disc.sqrt()) / pp).max(0.0)
 }
 
-fn step_to_box(x_opt: &[f64], s: &[f64], p: &[f64], bounds: Option<&Bounds>) -> f64 {
+fn step_to_box_with_idx(
+    x_opt: &[f64],
+    s: &[f64],
+    p: &[f64],
+    bounds: Option<&Bounds>,
+) -> (f64, Option<usize>) {
     let Some(b) = bounds else {
-        return f64::INFINITY;
+        return (f64::INFINITY, None);
     };
 
     let lo = b.lower();
     let hi = b.upper();
     let mut best = f64::INFINITY;
+    let mut hit = None;
 
     for i in 0..x_opt.len() {
         let cur = x_opt[i] + s[i];
         let pi = p[i];
 
         if pi > 0.0 && hi[i].is_finite() {
-            best = best.min(((hi[i] - cur) / pi).max(0.0));
+            let cand = ((hi[i] - cur) / pi).max(0.0);
+
+            if cand < best {
+                best = cand;
+                hit = Some(i);
+            }
         } else if pi < 0.0 && lo[i].is_finite() {
-            best = best.min(((lo[i] - cur) / pi).max(0.0));
+            let cand = ((lo[i] - cur) / pi).max(0.0);
+
+            if cand < best {
+                best = cand;
+                hit = Some(i);
+            }
         }
     }
 
-    best
-}
-
-fn select_replacement_index(ws: &BobyqaWorkspace, k_best: usize) -> usize {
-    let mut worst_idx = if k_best == 0 { 1 } else { 0 };
-    let mut worst_d2 = -1.0_f64;
-
-    for i in 0..ws.npt {
-        if i == k_best {
-            continue;
-        }
-
-        let d2 = dist_sq_to_point(ws, i, &ws.x_opt);
-
-        if d2 > worst_d2 {
-            worst_d2 = d2;
-            worst_idx = i;
-        }
-    }
-
-    worst_idx
+    (best, hit)
 }
 
 fn farthest_point_index(ws: &BobyqaWorkspace, k_best: usize, threshold: f64) -> Option<usize> {
@@ -855,68 +847,15 @@ fn farthest_point_index(ws: &BobyqaWorkspace, k_best: usize, threshold: f64) -> 
     found
 }
 
-fn geometry_refresh_point(
-    ws: &mut BobyqaWorkspace,
-    k_best: usize,
-    target_idx: usize,
-    rho: f64,
-    bounds: Option<&Bounds>,
-    geom_axis: &mut usize,
-) {
-    let n = ws.dim;
-    let best_off = k_best * n;
-    let tgt_off = target_idx * n;
-
-    // Pick an axis direction cycling across coordinates (and alternating +/- signs)
-    // that maximizes separation from all remaining interpolation points!
-    let mut best_cand = vec![0.0_f64; n];
-    let mut best_min_d2 = -1.0_f64;
-
-    for offset in 0..(2 * n) {
-        let dir_id = (*geom_axis + offset) % (2 * n);
-        let axis = dir_id % n;
-        let sign = if dir_id < n { 1.0 } else { -1.0 };
-
-        let mut cand = ws.points[best_off..best_off + n].to_vec();
-        let raw = cand[axis] + sign * rho;
-        cand[axis] = match bounds {
-            Some(b) => raw.clamp(b.lower()[axis], b.upper()[axis]),
-            None => raw,
-        };
-
-        let mut min_d2 = f64::INFINITY;
-
-        for i in 0..ws.npt {
-            if i == target_idx {
-                continue;
-            }
-
-            let d2 = dist_sq_to_point(ws, i, &cand);
-
-            if d2 < min_d2 {
-                min_d2 = d2;
-            }
-        }
-
-        if min_d2 > best_min_d2 {
-            best_min_d2 = min_d2;
-            best_cand = cand;
-        }
-    }
-
-    *geom_axis = (*geom_axis + 1) % (2 * n);
-    ws.points[tgt_off..tgt_off + n].copy_from_slice(&best_cand);
-}
-
 #[inline]
-fn dist_sq_to_point(ws: &BobyqaWorkspace, idx: usize, pt: &[f64]) -> f64 {
+pub(super) fn dist_sq_to_point(ws: &BobyqaWorkspace, idx: usize, pt: &[f64]) -> f64 {
     let n = ws.dim;
     let off = idx * n;
     dist_sq_slices(&ws.points[off..off + n], pt)
 }
 
 #[inline]
-fn dist_sq_slices(a: &[f64], b: &[f64]) -> f64 {
+pub(super) fn dist_sq_slices(a: &[f64], b: &[f64]) -> f64 {
     let mut d2 = 0.0_f64;
 
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -941,6 +880,6 @@ fn next_rho(rho: f64, rho_end: f64) -> f64 {
 }
 
 #[inline]
-fn l2_norm(v: &[f64]) -> f64 {
+pub(super) fn l2_norm(v: &[f64]) -> f64 {
     v.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }

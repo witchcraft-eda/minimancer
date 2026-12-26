@@ -1,6 +1,7 @@
 //! $O(N^2)$ incremental Cholesky factorization supporting rank-1 border append,
-//! $O(1)$ rollback (for Kriging Believer fantasy conditioning), and backward-stable
-//! $O(N^2)$ Givens-rotation row/column downdate deletion with zero warm-loop heap allocations.
+//! $O(1)$ rollback (for Kriging Believer fantasy conditioning), backward-stable
+//! $O(N^2)$ Givens-rotation row/column downdate deletion, and 4-way ILP-unrolled
+//! triangular solves with zero warm-loop heap allocations.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -9,6 +10,51 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use minimancer_core::{Error, Result};
+
+/// 4-way ILP-unrolled dot product for short-to-medium dense rows.
+#[inline]
+fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
+    let (a4, a_rem) = a.as_chunks::<4>();
+    let (b4, b_rem) = b.as_chunks::<4>();
+
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+
+    for (ac, bc) in a4.iter().zip(b4) {
+        s0 += ac[0] * bc[0];
+        s1 += ac[1] * bc[1];
+        s2 += ac[2] * bc[2];
+        s3 += ac[3] * bc[3];
+    }
+
+    let mut acc = (s0 + s1) + (s2 + s3);
+
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        acc += x * y;
+    }
+
+    acc
+}
+
+/// 4-way unrolled AXPY `out[j] -= a[j] * scale`.
+#[inline]
+fn sub_scaled_unrolled4(out: &mut [f64], a: &[f64], scale: f64) {
+    let (o4, o_rem) = out.as_chunks_mut::<4>();
+    let (a4, a_rem) = a.as_chunks::<4>();
+
+    for (oc, ac) in o4.iter_mut().zip(a4) {
+        oc[0] -= ac[0] * scale;
+        oc[1] -= ac[1] * scale;
+        oc[2] -= ac[2] * scale;
+        oc[3] -= ac[3] * scale;
+    }
+
+    for (o, &x) in o_rem.iter_mut().zip(a_rem) {
+        *o -= x * scale;
+    }
+}
 
 /// Lower-triangular Cholesky factor $L$ ($L L^\top = K$) with pre-allocated
 /// square capacity enabling $O(N^2)$ append, $O(N^2)$ row/column deletion, and
@@ -57,13 +103,71 @@ impl IncrementalCholesky {
 
         let cap = capacity.max(n);
         let mut chol = Self::with_capacity(cap);
+        chol.factor_dense_in_place(n, gram)?;
+        Ok(chol)
+    }
 
-        for i in 0..n {
-            let row = &gram[i * n..(i + 1) * n];
-            chol.append_row(&row[..i], row[i])?;
+    /// Factor a dense symmetric row-major `n × n` matrix `gram` directly into `self`,
+    /// reusing existing storage whenever `self.capacity >= n`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches, non-finite entries, or non-positive-definite matrices.
+    pub fn factor_dense_in_place(&mut self, n: usize, gram: &[f64]) -> Result<()> {
+        if gram.len() != n * n {
+            return Err(Error::DimensionMismatch {
+                expected: n * n,
+                actual: gram.len(),
+            });
         }
 
-        Ok(chol)
+        if n > self.capacity {
+            self.reserve(n);
+        }
+
+        let cap = self.capacity;
+        self.n = 0;
+
+        for i in 0..n {
+            let row_i = i * cap;
+            let gram_row = &gram[i * n..(i + 1) * n];
+
+            for j in 0..i {
+                let row_j = j * cap;
+                let aij = gram_row[j];
+
+                if !aij.is_finite() {
+                    return Err(Error::NonFinite);
+                }
+
+                let dot =
+                    dot_unrolled4(&self.lower[row_i..row_i + j], &self.lower[row_j..row_j + j]);
+                self.lower[row_i + j] = (aij - dot) * self.inv_diag[j];
+            }
+
+            let diag_a = gram_row[i];
+
+            if !diag_a.is_finite() {
+                return Err(Error::NonFinite);
+            }
+
+            let norm_sq =
+                dot_unrolled4(&self.lower[row_i..row_i + i], &self.lower[row_i..row_i + i]);
+            let schur = diag_a - norm_sq;
+
+            if !schur.is_finite() || schur <= 1e-18 {
+                return Err(Error::LinearAlgebra(
+                    "dense Cholesky encountered non-positive pivot",
+                ));
+            }
+
+            let l_ii = schur.sqrt();
+            self.lower[row_i + i] = l_ii;
+            self.inv_diag[i] = 1.0 / l_ii;
+            self.n = i + 1;
+        }
+
+        Ok(())
     }
 
     /// Current matrix order $n$.
@@ -158,7 +262,7 @@ impl IncrementalCholesky {
     /// Append one bordered symmetric row/column `(cross_cov, diag_val)` in strictly
     /// $O(N^2)$ flops — performing **zero heap allocations** whenever `self.len() < self.capacity()`.
     ///
-    /// Solves $L w = \text{cross\_cov}$ via forward substitution and sets
+    /// Solves $L w = \text{cross\_cov}$ via 4-way unrolled forward substitution and sets
     /// $L_{n, 0..n} = w^\top$, $L_{n, n} = \sqrt{\text{diag\_val} - \|w\|_2^2}$.
     ///
     /// # Errors
@@ -188,19 +292,19 @@ impl IncrementalCholesky {
 
         // Forward solve L * w = cross_cov directly into row `n` of `self.lower`.
         for i in 0..n {
-            let mut sum = cross_cov[i];
+            let ci = cross_cov[i];
 
-            if !sum.is_finite() {
+            if !ci.is_finite() {
                 return Err(Error::NonFinite);
             }
 
             let li_off = i * cap;
+            let dot = dot_unrolled4(
+                &self.lower[li_off..li_off + i],
+                &self.lower[row_off..row_off + i],
+            );
 
-            for j in 0..i {
-                sum -= self.lower[li_off + j] * self.lower[row_off + j];
-            }
-
-            let wi = sum * self.inv_diag[i];
+            let wi = (ci - dot) * self.inv_diag[i];
             self.lower[row_off + i] = wi;
             norm_sq += wi * wi;
         }
@@ -293,8 +397,8 @@ impl IncrementalCholesky {
         Ok(())
     }
 
-    /// Solve $L y = b$ in $O(N^2)$ flops writing into `out` (`len == self.len()`)
-    /// with zero heap allocations.
+    /// Solve $L y = b$ in $O(N^2)$ flops via 4-way unrolled forward substitution
+    /// writing into `out` (`len == self.len()`) with zero heap allocations.
     ///
     /// # Errors
     ///
@@ -312,14 +416,9 @@ impl IncrementalCholesky {
         let cap = self.capacity;
 
         for i in 0..n {
-            let mut sum = b[i];
             let row_off = i * cap;
-
-            for j in 0..i {
-                sum -= self.lower[row_off + j] * out[j];
-            }
-
-            out[i] = sum * self.inv_diag[i];
+            let dot = dot_unrolled4(&self.lower[row_off..row_off + i], &out[..i]);
+            out[i] = (b[i] - dot) * self.inv_diag[i];
         }
 
         Ok(())
@@ -351,22 +450,18 @@ impl IncrementalCholesky {
             });
         }
 
-        let cap = self.capacity;
         let mut rem_var = prior_var;
 
         if rem_var <= var_stop {
             return Ok(None);
         }
 
+        let cap = self.capacity;
+
         for i in 0..n {
-            let mut sum = b[i];
             let row_off = i * cap;
-
-            for j in 0..i {
-                sum -= self.lower[row_off + j] * out[j];
-            }
-
-            let vi = sum * self.inv_diag[i];
+            let dot = dot_unrolled4(&self.lower[row_off..row_off + i], &out[..i]);
+            let vi = (b[i] - dot) * self.inv_diag[i];
             out[i] = vi;
             rem_var -= vi * vi;
 
@@ -378,8 +473,8 @@ impl IncrementalCholesky {
         Ok(Some(rem_var.max(0.0)))
     }
 
-    /// Solve $L^\top x = y$ in $O(N^2)$ flops writing into `out` (`len == self.len()`)
-    /// with zero heap allocations.
+    /// Solve $L^\top x = y$ in $O(N^2)$ flops via 4-way unrolled backward substitution
+    /// writing into `out` (`len == self.len()`) with zero heap allocations.
     ///
     /// # Errors
     ///
@@ -401,10 +496,7 @@ impl IncrementalCholesky {
             let xi = out[i] * self.inv_diag[i];
             out[i] = xi;
             let row_off = i * cap;
-
-            for j in 0..i {
-                out[j] -= self.lower[row_off + j] * xi;
-            }
+            sub_scaled_unrolled4(&mut out[..i], &self.lower[row_off..row_off + i], xi);
         }
 
         Ok(())
@@ -419,6 +511,42 @@ impl IncrementalCholesky {
     pub fn solve_spd(&self, b: &[f64], tmp: &mut [f64], out: &mut [f64]) -> Result<()> {
         self.solve_lower(b, tmp)?;
         self.solve_upper_t(tmp, out)
+    }
+
+    /// Compute the full symmetric inverse $K^{-1} = L^{-\top} L^{-1}$ into row-major
+    /// `k_inv_out` (`len >= n * n`) using scratch `l_inv_t_buf` (`len >= n * n`) in
+    /// cache-contiguous 4-way unrolled $O(n^3 / 3)$ flops!
+    pub(crate) fn compute_inverse_into(&self, l_inv_t_buf: &mut [f64], k_inv_out: &mut [f64]) {
+        let n = self.n;
+        let cap = self.capacity;
+
+        // 1. Compute L^{-T} (transpose of L^{-1}) stored row-major so column j of L^{-1}
+        //    is contiguous in row j of `l_inv_t_buf` (`l_inv_t[j * n + i] = L^{-1}_{i, j}` for i >= j)!
+        for j in 0..n {
+            let col_j = &mut l_inv_t_buf[j * n..(j + 1) * n];
+            col_j[j] = self.inv_diag[j];
+
+            for i in (j + 1)..n {
+                let l_row = i * cap;
+                let dot = dot_unrolled4(&self.lower[l_row + j..l_row + i], &col_j[j..i]);
+                col_j[i] = -dot * self.inv_diag[i];
+            }
+        }
+
+        // 2. Form symmetric K^{-1} = L^{-T} L^{-1} via contiguous 4-way unrolled dot products:
+        //    K^{-1}_{i, j} = dot(col_i[i..n], col_j[i..n]) for j <= i!
+        for i in 0..n {
+            let row_i = &l_inv_t_buf[i * n + i..i * n + n];
+            let diag = dot_unrolled4(row_i, row_i);
+            k_inv_out[i * n + i] = diag;
+
+            for j in 0..i {
+                let row_j = &l_inv_t_buf[j * n + i..j * n + n];
+                let val = dot_unrolled4(row_i, row_j);
+                k_inv_out[i * n + j] = val;
+                k_inv_out[j * n + i] = val;
+            }
+        }
     }
 }
 

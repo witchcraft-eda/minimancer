@@ -37,7 +37,7 @@ gemmstone-dense = { version = "0.4.0", default-features = false }
 gemmstone-matrix = { version = "0.4.0", default-features = false }
 gemmstone-sparse = { version = "0.4.0", default-features = false }
 serde = { version = "1", default-features = false }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = { version = "2", default-features = false }
 
 [package]

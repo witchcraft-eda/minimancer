@@ -1,6 +1,7 @@
 //! SVD-regularized damped Gauss–Newton solver with truncated Moore–Penrose
-//! pseudoinverse steps, infinity-norm trust-region clamping, and reusable
-//! zero-allocation workspaces.
+//! pseudoinverse steps, $O(k \cdot n)$ damped SVD trust-region stepping
+//! $p(\lambda) = \sum_i \frac{\sigma_i}{\sigma_i^2 + \lambda} (-u_i^\top r) v_i$,
+//! and reusable zero-allocation workspaces.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,6 +44,7 @@ pub struct GaussNewtonWorkspace {
     jac_mat: Mat<f64>,
     rhs_col: Col<f64>,
     step_col: Col<f64>,
+    ut_neg_r: Vec<f64>,
     grad: Vec<f64>,
     svd_ws: SvdWorkspace<f64>,
     scratch: MemBuffer,
@@ -61,6 +63,7 @@ impl GaussNewtonWorkspace {
             ));
         }
 
+        let k = num_residuals.min(dim);
         let req =
             Svd::<f64>::compute_scratch_req(num_residuals, dim, SvdJob::Thin, Executor::Seq).or(
                 Svd::<f64>::solve_scratch_req(num_residuals, dim, 1, Executor::Seq),
@@ -69,7 +72,7 @@ impl GaussNewtonWorkspace {
         let mut svd_ws = SvdWorkspace::<f64>::new();
         let mut jac_mat = Mat::<f64>::zeros(num_residuals, dim);
 
-        for i in 0..num_residuals.min(dim) {
+        for i in 0..k {
             jac_mat[(i, i)] = 1.0;
         }
 
@@ -94,6 +97,7 @@ impl GaussNewtonWorkspace {
             jac_mat,
             rhs_col: Col::<f64>::zeros(num_residuals),
             step_col: Col::<f64>::zeros(dim),
+            ut_neg_r: vec![0.0_f64; k],
             grad: vec![0.0_f64; dim],
             svd_ws,
             scratch,
@@ -331,7 +335,7 @@ impl Default for GaussNewtonOptions {
 }
 
 /// SVD-regularized damped Gauss–Newton nonlinear least-squares solver with
-/// trust-region scaling, Armijo backtracking, and box-bound projection.
+/// $O(k \cdot n)$ damped SVD trust-region stepping and box-bound projection.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GaussNewtonSolver {
     options: GaussNewtonOptions,
@@ -368,7 +372,8 @@ impl GaussNewtonSolver {
         self.solve_with_workspace(problem, x0, problem.bounds(), stop, &mut ws)
     }
 
-    /// Solve `problem` reusing `ws` for all SVD and residual scratch storage.
+    /// Solve `problem` reusing `ws` for all SVD and residual scratch storage with
+    /// zero inner-loop heap allocations.
     ///
     /// # Errors
     ///
@@ -409,8 +414,7 @@ impl GaussNewtonSolver {
 
         let mut cost = half_norm_sq(&ws.r);
         let mut trust_radius = self.options.initial_trust_radius;
-        let mut step_buf = vec![0.0_f64; n];
-        let mut rhs_buf = vec![0.0_f64; m];
+        let mut lambda = 0.0_f64;
         let mut grad_norm = f64::INFINITY;
         let mut iterations = 0usize;
         let mut termination = TerminationReason::BudgetExhausted;
@@ -450,8 +454,6 @@ impl GaussNewtonSolver {
             ws.grad.fill(0.0);
 
             for i in 0..m {
-                rhs_buf[i] = -ws.r[i];
-
                 for j in 0..n {
                     let v = ws.jac_row_major[i * n + j];
                     ws.jac_mat[(i, j)] = v;
@@ -466,77 +468,96 @@ impl GaussNewtonSolver {
                 break;
             }
 
-            let step_info = {
-                // Borrow `jac_mat` immutably via a stack copy into `ws.svd_ws` by passing a local matrix view:
-                // To avoid aliasing `ws.jac_mat` and `&mut ws`, compute SVD directly on `ws`.
-                let svd = ws
-                    .svd_ws
-                    .compute(
-                        ws.jac_mat.view(),
-                        SvdJob::Thin,
-                        (Executor::Seq, MemStack::new(&mut ws.scratch)),
-                    )
-                    .map_err(|_| Error::LinearAlgebra("SVD factorization failed"))?;
+            // Compute thin SVD ONCE per iteration, then evaluate damped Tikhonov steps
+            // p(lambda) = sum_{i < rank} (sigma_i / (sigma_i^2 + lambda)) * (-u_i^T r) * v_i
+            // in O(rank * n) flops with ZERO extra factorizations!
+            let svd = ws
+                .svd_ws
+                .compute(
+                    ws.jac_mat.view(),
+                    SvdJob::Thin,
+                    (Executor::Seq, MemStack::new(&mut ws.scratch)),
+                )
+                .map_err(|_| Error::LinearAlgebra("SVD factorization failed"))?;
 
-                let eff_rtol = self.options.svd_rtol.max(svd.default_rtol());
-                let rank = svd.numerical_rank(eff_rtol);
+            let eff_rtol = self.options.svd_rtol.max(svd.default_rtol());
+            let rank = svd.numerical_rank(eff_rtol);
 
-                if rank == 0 {
-                    None
-                } else {
-                    for i in 0..m {
-                        ws.rhs_col[i] = rhs_buf[i];
-                    }
-
-                    svd.solve_vec_min_norm_into(
-                        ws.rhs_col.view(),
-                        ws.step_col.view_mut(),
-                        Some(eff_rtol),
-                        Executor::Seq,
-                        MemStack::new(&mut ws.scratch),
-                    )
-                    .map_err(|_| Error::LinearAlgebra("SVD solve failed"))?;
-
-                    let mut max_abs = 0.0_f64;
-
-                    for j in 0..n {
-                        step_buf[j] = ws.step_col[j];
-                        max_abs = max_abs.max(step_buf[j].abs());
-                    }
-
-                    if !max_abs.is_finite() || max_abs <= 1e-15 {
-                        None
-                    } else {
-                        let clamped = max_abs > trust_radius;
-
-                        if clamped {
-                            let scale = trust_radius / max_abs;
-
-                            for slot in &mut step_buf {
-                                *slot *= scale;
-                            }
-                        }
-
-                        Some((clamped, max_abs))
-                    }
-                }
-            };
-
-            let Some((was_clamped, _)) = step_info else {
+            if rank == 0 {
                 termination = TerminationReason::Stalled;
                 break;
-            };
+            }
 
-            // Backtracking line search along the SVD-regularized direction.
-            let mut alpha = 1.0_f64;
+            let sigmas = svd.singular_values();
+            let sigma_max = sigmas[0];
+            let sigma_min_sq = sigmas[rank - 1] * sigmas[rank - 1];
+            let u_view = svd.u();
+            let v_view = svd.v();
+
+            // Precompute ut_neg_r[i] = -u_i^T r for i in 0..rank (O(m * rank) once!).
+            for i in 0..rank {
+                let mut dot = 0.0_f64;
+
+                for r_idx in 0..m {
+                    dot += u_view[(r_idx, i)] * ws.r[r_idx];
+                }
+
+                ws.ut_neg_r[i] = -dot;
+            }
+
             let mut accepted = false;
             let mut actual_step_inf = 0.0_f64;
+            let mut trial_lambda = lambda;
+            let mut attempts = 0usize;
 
-            for _ in 0..16 {
+            while attempts < 24 {
+                attempts += 1;
+
+                // Evaluate damped SVD step p(trial_lambda) in O(rank * n).
+                for j in 0..n {
+                    let mut acc = 0.0_f64;
+
+                    for i in 0..rank {
+                        let si = sigmas[i];
+                        let weight = (si / (si * si + trial_lambda)) * ws.ut_neg_r[i];
+                        acc += v_view[(j, i)] * weight;
+                    }
+
+                    ws.step_col[j] = acc;
+                }
+
+                let mut max_abs = 0.0_f64;
+
+                for j in 0..n {
+                    let v = ws.step_col[j];
+
+                    if !v.is_finite() {
+                        max_abs = f64::NAN;
+                        break;
+                    }
+
+                    max_abs = max_abs.max(v.abs());
+                }
+
+                if !max_abs.is_finite() {
+                    trial_lambda = if trial_lambda == 0.0 {
+                        (1e-6 * sigma_max * sigma_max).max(1e-12)
+                    } else {
+                        trial_lambda * 10.0
+                    };
+                    continue;
+                }
+
+                let (scale, hit_clamp) = if max_abs > trust_radius && max_abs > 0.0 {
+                    (trust_radius / max_abs, true)
+                } else {
+                    (1.0, false)
+                };
+
                 actual_step_inf = 0.0;
 
                 for j in 0..n {
-                    let raw = ws.x[j] + alpha * step_buf[j];
+                    let raw = ws.x[j] + scale * ws.step_col[j];
                     let clamped = match bounds {
                         Some(b) => raw.clamp(b.lower()[j], b.upper()[j]),
                         None => raw,
@@ -554,35 +575,76 @@ impl GaussNewtonSolver {
                     let trial_cost = half_norm_sq(&ws.r_trial);
 
                     if trial_cost.is_finite() && trial_cost < cost {
+                        let act_red = cost - trial_cost;
+                        // Predicted reduction for damped SVD step (exact when unclamped).
+                        let mut pred_red = 0.0_f64;
+
+                        for i in 0..rank {
+                            let si = sigmas[i];
+                            let s2 = si * si;
+                            let coeff = scale * s2 / (s2 + trial_lambda);
+                            let u_i = ws.ut_neg_r[i];
+                            pred_red += (coeff - 0.5 * coeff * coeff) * u_i * u_i;
+                        }
+
                         ws.x.copy_from_slice(&ws.x_trial);
                         ws.r.copy_from_slice(&ws.r_trial);
                         cost = trial_cost;
                         accepted = true;
+
+                        let rho = if pred_red > 1e-30 {
+                            act_red / pred_red
+                        } else {
+                            1.0
+                        };
+
+                        if rho > 0.75 {
+                            lambda = if rho > 0.9 || trial_lambda <= 1e-6 * sigma_max * sigma_max {
+                                0.0
+                            } else {
+                                trial_lambda * 0.1
+                            };
+
+                            if hit_clamp {
+                                trust_radius =
+                                    (trust_radius * 2.0).min(self.options.max_trust_radius);
+                            }
+                        } else if rho > 0.25 {
+                            lambda = trial_lambda * 0.5;
+                        } else {
+                            lambda = trial_lambda;
+                        }
+
                         break;
                     }
                 } else {
                     evaluations += 1;
                 }
 
-                alpha *= 0.5;
+                // Increase Tikhonov damping smoothly to rotate step toward steepest descent!
+                trial_lambda = if trial_lambda == 0.0 {
+                    (1e-4 * sigma_min_sq)
+                        .max(1e-8 * sigma_max * sigma_max)
+                        .max(1e-12)
+                } else {
+                    trial_lambda * 4.0
+                };
+
+                if trial_lambda > 1e16 * (sigma_max * sigma_max).max(1.0) {
+                    break;
+                }
             }
 
             iterations += 1;
 
             if !accepted {
-                // Fallback damped steepest descent step if SVD direction hit an active bound or stalled.
                 if actual_step_inf <= self.options.step_tol {
                     termination = TerminationReason::StepTolerance;
                 } else {
                     termination = TerminationReason::Stalled;
                 }
-                break;
-            }
 
-            if alpha == 1.0 && was_clamped {
-                trust_radius = (trust_radius * 2.0).min(self.options.max_trust_radius);
-            } else if alpha < 0.5 {
-                trust_radius = (trust_radius * 0.5).max(self.options.step_tol * 10.0);
+                break;
             }
         }
 

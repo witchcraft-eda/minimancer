@@ -108,10 +108,11 @@ impl DerivativeChecker {
         let mut numeric = vec![0.0_f64; n];
         let mut work = vec![0.0_f64; n];
 
-        let _ = problem.eval_with_grad(x, &mut analytic)?;
-        central_diff_grad_into(
+        let f0 = problem.eval_with_grad(x, &mut analytic)?;
+        central_diff_grad_with_f0_into(
             problem,
             x,
+            Some(f0),
             problem.bounds(),
             self.options.step,
             &mut work,
@@ -294,12 +295,16 @@ fn compare_slices(
 /// Zero-allocation central (or boundary-safe one-sided) finite-difference gradient
 /// writing into `grad_out` using caller-supplied `work` (`len == x.len()`).
 ///
+/// Reuses a caller-supplied `f0_cached = Some(f(x))` on active box boundaries to
+/// avoid redundant center evaluations along every boundary coordinate.
+///
 /// # Errors
 ///
 /// Propagates objective evaluation failures or non-finite values.
-pub(crate) fn central_diff_grad_into<P: Objective + ?Sized>(
+pub(crate) fn central_diff_grad_with_f0_into<P: Objective + ?Sized>(
     problem: &P,
     x: &[f64],
+    mut f0_cached: Option<f64>,
     bounds: Option<&Bounds>,
     explicit_step: Option<f64>,
     work: &mut [f64],
@@ -331,18 +336,36 @@ pub(crate) fn central_diff_grad_into<P: Objective + ?Sized>(
             evals += 2;
             grad_out[j] = (f_hi - f_lo) / (hi - lo);
         } else if hi > xj {
-            let f0 = problem.eval(&work[..n])?;
+            let f0 = match f0_cached {
+                Some(v) => v,
+                None => {
+                    let v = problem.eval(&work[..n])?;
+                    evals += 1;
+                    f0_cached = Some(v);
+                    v
+                }
+            };
+
             work[j] = hi;
             let f_hi = problem.eval(&work[..n])?;
             work[j] = xj;
-            evals += 2;
+            evals += 1;
             grad_out[j] = (f_hi - f0) / (hi - xj);
         } else if lo < xj {
-            let f0 = problem.eval(&work[..n])?;
+            let f0 = match f0_cached {
+                Some(v) => v,
+                None => {
+                    let v = problem.eval(&work[..n])?;
+                    evals += 1;
+                    f0_cached = Some(v);
+                    v
+                }
+            };
+
             work[j] = lo;
             let f_lo = problem.eval(&work[..n])?;
             work[j] = xj;
-            evals += 2;
+            evals += 1;
             grad_out[j] = (f0 - f_lo) / (xj - lo);
         } else {
             grad_out[j] = 0.0;
@@ -449,6 +472,86 @@ pub(crate) fn central_diff_jacobian_into<P: LeastSquaresResidual + ?Sized>(
             for i in 0..m {
                 jac_out[i * n + j] = 0.0;
             }
+        }
+    }
+
+    Ok(evals)
+}
+
+/// Zero-allocation boundary-safe forward (or backward at upper bound) finite-difference
+/// Jacobian requiring only `n` residual evaluations per step (half of central FD!).
+///
+/// # Errors
+///
+/// Propagates residual evaluation failures or non-finite values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_diff_jacobian_into<P: LeastSquaresResidual + ?Sized>(
+    problem: &P,
+    x: &[f64],
+    r_center: &[f64],
+    bounds: Option<&Bounds>,
+    explicit_step: Option<f64>,
+    work_x: &mut [f64],
+    r_pert: &mut [f64],
+    jac_out: &mut [f64],
+) -> Result<usize> {
+    const SQRT_EPS: f64 = 1.490_116_119_384_765_6e-8;
+
+    let n = x.len();
+    let m = r_center.len();
+    work_x[..n].copy_from_slice(x);
+
+    let mut evals = 0usize;
+
+    for j in 0..n {
+        let xj = x[j];
+        let h = explicit_step.unwrap_or_else(|| SQRT_EPS * xj.abs().max(1.0));
+        let lo_bound = bounds.map_or(f64::NEG_INFINITY, |b| b.lower()[j]);
+        let hi_bound = bounds.map_or(f64::INFINITY, |b| b.upper()[j]);
+
+        let raw_hi = perturb(xj, h).unwrap_or(xj + h);
+        let raw_lo = perturb(xj, -h).unwrap_or(xj - h);
+        let hi = raw_hi.min(hi_bound);
+        let lo = raw_lo.max(lo_bound);
+
+        let (target, sign_fwd) = if hi - xj >= 0.5 * h && hi > xj {
+            (hi, true)
+        } else if xj - lo > 0.0 {
+            (lo, false)
+        } else if hi > xj {
+            (hi, true)
+        } else {
+            for i in 0..m {
+                jac_out[i * n + j] = 0.0;
+            }
+
+            continue;
+        };
+
+        work_x[j] = target;
+        problem.eval_residuals(&work_x[..n], &mut r_pert[..m])?;
+        work_x[j] = xj;
+        evals += 1;
+
+        let inv_span = if sign_fwd {
+            1.0 / (target - xj)
+        } else {
+            1.0 / (xj - target)
+        };
+
+        for i in 0..m {
+            let diff = if sign_fwd {
+                r_pert[i] - r_center[i]
+            } else {
+                r_center[i] - r_pert[i]
+            };
+            let d = diff * inv_span;
+
+            if !d.is_finite() {
+                return Err(Error::NonFinite);
+            }
+
+            jac_out[i * n + j] = d;
         }
     }
 
