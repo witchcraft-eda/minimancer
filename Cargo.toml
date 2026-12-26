@@ -27,6 +27,7 @@ minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.1.0", defaul
 broomstick-complex = { version = "0.5.0", default-features = false }
 broomstick-core = { version = "0.5.0", default-features = false }
 broomstick-differentiation = { version = "0.5.0", default-features = false }
+broomstick-interpolation = { version = "0.5.0", default-features = false }
 broomstick-stats = { version = "0.5.0", default-features = false }
 broomstick-views = { version = "0.5.0", default-features = false }
 cauldrun-core = { version = "0.3.0", default-features = false }

@@ -18,10 +18,39 @@ all-features = true
 
 [features]
 default = ["std"]
-alloc = ["minimancer-core/alloc"]
-std = ["alloc", "minimancer-core/std"]
+alloc = [
+    "minimancer-core/alloc",
+    "minimancer-local/alloc",
+    "broomstick-core/alloc",
+    "broomstick-stats/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "minimancer-core/std",
+    "minimancer-local/std",
+    "broomstick-core/std",
+    "broomstick-interpolation/std",
+    "broomstick-stats/std",
+    "serde?/std",
+]
 parallel = ["std", "minimancer-core/parallel"]
-serde = ["minimancer-core/serde"]
+serde = [
+    "dep:serde",
+    "minimancer-core/serde",
+    "minimancer-local/serde",
+    "broomstick-interpolation/serde",
+    "broomstick-stats/serde",
+]
 
 [dependencies]
+broomstick-core = { workspace = true, features = ["alloc"] }
+broomstick-interpolation.workspace = true
+broomstick-stats = { workspace = true, features = ["alloc"] }
 minimancer-core = { workspace = true, features = ["alloc"] }
+minimancer-local = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, optional = true, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+minimancer-global = { workspace = true, features = ["std"] }
+serde_json.workspace = true

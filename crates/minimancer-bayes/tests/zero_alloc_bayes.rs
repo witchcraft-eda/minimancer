@@ -1,0 +1,129 @@
+//! Counting-allocator verification guaranteeing `alloc_count == 0` in warm
+//! $O(N^2)$ `IncrementalCholesky` append/remove/solve and `IncrementalGp` / `IncrementalGek`
+//! prediction & incremental observation updates!
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use broomstick_interpolation::GpKernel;
+use minimancer_bayes::{IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateWorkspace};
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAlloc;
+
+// SAFETY: Delegates directly to `std::alloc::System` and increments a thread-local
+// allocation counter only when tracking is active on the current test thread.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        TRACKING.with(|t| {
+            if t.get() {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+
+        // SAFETY: Forwarding directly to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding directly to `System::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        TRACKING.with(|t| {
+            if t.get() {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        });
+
+        // SAFETY: Forwarding directly to `System::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn assert_zero_allocs<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    ALLOC_COUNT.with(|c| c.set(0));
+    TRACKING.with(|t| t.set(true));
+
+    let out = f();
+
+    TRACKING.with(|t| t.set(false));
+    let count = ALLOC_COUNT.with(Cell::get);
+
+    assert_eq!(
+        count, 0,
+        "expected 0 warm-loop heap allocations in '{label}', observed {count}"
+    );
+
+    out
+}
+
+#[test]
+fn incremental_cholesky_and_surrogate_hot_loops_perform_zero_heap_allocations() {
+    let mut chol = IncrementalCholesky::with_capacity(32);
+
+    for i in 0..16 {
+        let mut cross = vec![0.0_f64; i];
+
+        for (j, slot) in cross.iter_mut().enumerate() {
+            *slot = (-0.2 * ((i - j) as f64).powi(2)).exp();
+        }
+
+        chol.append_row(&cross, 1.01).unwrap();
+    }
+
+    let cross_new = [0.1_f64; 16];
+    let rhs = [1.0_f64; 17];
+    let mut tmp = [0.0_f64; 17];
+    let mut sol = [0.0_f64; 17];
+
+    assert_zero_allocs("IncrementalCholesky append + solve + remove", || {
+        chol.append_row(&cross_new, 1.05).unwrap();
+        chol.solve_spd(&rhs, &mut tmp, &mut sol).unwrap();
+        chol.remove_row(5).unwrap();
+    });
+
+    // Zero-allocation IncrementalGp predict + append_observation + rollback!
+    let pts: Vec<Vec<f64>> = (0..12)
+        .map(|i| vec![(i as f64) / 12.0, ((i * 7 % 11) as f64) / 11.0])
+        .collect();
+    let pt_refs: Vec<&[f64]> = pts.iter().map(Vec::as_slice).collect();
+    let vals: Vec<f64> = pts.iter().map(|p| p[0] * p[0] + p[1]).collect();
+    let kernel = GpKernel::Matern52 {
+        length_scale: 0.4,
+        variance: 1.0,
+    };
+
+    let mut gp = IncrementalGp::fit(&pt_refs, &vals, kernel.clone(), 1e-4, 32).unwrap();
+    let mut ws = SurrogateWorkspace::with_capacity(64, 2);
+    let q = [0.35, 0.65];
+
+    let pred = assert_zero_allocs("IncrementalGp predict + append + rollback", || {
+        let p0 = gp.predict_with_workspace(&q, &mut ws).unwrap();
+        gp.append_observation(&q, p0.mean, &mut ws).unwrap();
+        let p1 = gp.predict_with_workspace(&[0.5, 0.5], &mut ws).unwrap();
+        gp.rollback(12, &mut ws).unwrap();
+        p1
+    });
+
+    assert!(pred.mean.is_finite() && pred.variance >= 0.0);
+
+    // Zero-allocation IncrementalGek prediction!
+    let grads: Vec<Vec<f64>> = pts.iter().map(|p| vec![2.0 * p[0], 1.0]).collect();
+    let grad_refs: Vec<&[f64]> = grads.iter().map(Vec::as_slice).collect();
+    let gek = IncrementalGek::fit(&pt_refs, &vals, &grad_refs, kernel, 1e-5, 1e-4, 24).unwrap();
+
+    let gek_pred = assert_zero_allocs("IncrementalGek::predict_with_workspace", || {
+        gek.predict_with_workspace(&q, &mut ws).unwrap()
+    });
+
+    assert!(gek_pred.mean.is_finite() && gek_pred.variance >= 0.0);
+}

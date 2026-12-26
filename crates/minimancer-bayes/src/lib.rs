@@ -8,4 +8,17 @@ extern crate alloc;
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
 
+pub mod acquisition;
+pub mod bo;
+pub mod cholesky_inc;
+pub mod mobo;
+pub mod multifidelity;
+pub mod surrogate;
+
+pub use acquisition::{AcquisitionKind, AcquisitionOptOptions, maximize_acquisition};
+pub use bo::{BayesianOptimizer, BoCheckpoint, BoOptions, TurboOptions};
+pub use cholesky_inc::IncrementalCholesky;
 pub use minimancer_core as core;
+pub use mobo::{MoboCheckpoint, MoboOptions, MultiObjectiveBayesianOptimizer};
+pub use multifidelity::{MfBoCheckpoint, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions};
+pub use surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};

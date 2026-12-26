@@ -36,6 +36,14 @@ pub use minimancer_global::{
 #[cfg(feature = "bayes")]
 pub use minimancer_bayes as bayes;
 
+#[cfg(feature = "bayes")]
+pub use minimancer_bayes::{
+    AcquisitionKind, AcquisitionOptOptions, BayesianOptimizer, BoCheckpoint, BoOptions,
+    IncrementalCholesky, IncrementalGek, IncrementalGp, MfBoCheckpoint, MoboCheckpoint,
+    MoboOptions, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions,
+    MultiObjectiveBayesianOptimizer, SurrogateModel, SurrogateWorkspace, TurboOptions,
+};
+
 pub use minimancer_core::{
     AskTellSolver, AtomicStop, BestSolution, Bounds, Candidate, ConstrainedProblem, CounterRng,
     DesignSpace, Error, EvalBudget, FnGradObjective, FnObjective, LeastSquaresResidual,
