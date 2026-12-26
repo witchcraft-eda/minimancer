@@ -22,6 +22,7 @@ alloc = [
     "minimancer-core/alloc",
     "minimancer-local/alloc",
     "broomstick-core/alloc",
+    "broomstick-interval/alloc",
     "broomstick-stats/alloc",
     "gemmstone-core/alloc",
     "gemmstone-matrix/alloc",
@@ -33,6 +34,7 @@ std = [
     "minimancer-core/std",
     "minimancer-local/std",
     "broomstick-core/std",
+    "broomstick-interval/std",
     "broomstick-stats/std",
     "gemmstone-core/std",
     "gemmstone-matrix/std",
@@ -44,11 +46,13 @@ serde = [
     "dep:serde",
     "minimancer-core/serde",
     "minimancer-local/serde",
+    "broomstick-interval/serde",
     "broomstick-stats/serde",
 ]
 
 [dependencies]
 broomstick-core = { workspace = true, features = ["alloc"] }
+broomstick-interval = { workspace = true, features = ["alloc", "exact"] }
 broomstick-stats = { workspace = true, features = ["alloc"] }
 cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
 cauldrun-scheduler = { workspace = true, optional = true }

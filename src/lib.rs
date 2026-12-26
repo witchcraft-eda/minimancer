@@ -29,10 +29,16 @@ pub use minimancer_global as global;
 
 #[cfg(feature = "global")]
 pub use minimancer_global::{
-    CmaEs, CmaEsCheckpoint, CmaEsOptions, DeCheckpoint, DeOptions, DeStrategy,
-    DifferentialEvolution, GlobalLocalPipeline, InitSampling, LocalPolish, Nsga2, Nsga2Checkpoint,
-    Nsga2Options, ParetoIndividual, PipelineResult, constrained_dominates, generate_unit_samples,
-    hypervolume_indicator, non_dominated_indices, r2_indicator,
+    BackfitOptions, BackfitResult, BackfitSampler, BayesianBackfitter, CertifiedExtrema,
+    CertifiedGlobalMinimizer, CertifiedGlobalOptions, CertifiedOptimum, ChainDraws, CmaEs,
+    CmaEsCheckpoint, CmaEsOptions, DeCheckpoint, DeOptions, DeStrategy, DifferentialEvolution,
+    EnclosureError, FnRobustObjective, GaussianBackfitProblem, GlobalLocalPipeline, HmcConfig,
+    InitSampling, InnerMaximizerKind, Interval, LocalPolish, LogPosterior, MassMatrix,
+    MassMatrixAdaptation, MultiTaylorModel, Nsga2, Nsga2Checkpoint, Nsga2Options, NutsConfig,
+    ParetoIndividual, PipelineResult, RobustMinimaxOptions, RobustMinimaxResult,
+    RobustMinimaxSolver, RobustObjective, WorstCaseCorner, constrained_dominates,
+    effective_sample_size, generate_unit_samples, hypervolume_indicator, non_dominated_indices,
+    r2_indicator, split_rhat,
 };
 
 #[cfg(feature = "bayes")]

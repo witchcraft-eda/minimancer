@@ -6,13 +6,18 @@
 
 #[cfg(feature = "serde")]
 use minimancer_core::AskTellSolver;
+#[cfg(feature = "parallel")]
+use minimancer_core::FnObjective;
 use minimancer_core::{
-    DesignSpace, EvalBudget, FnObjective, NoStop, TrialEvaluation, VariableSpec, run_ask_tell_sync,
+    DesignSpace, EvalBudget, NoStop, TrialEvaluation, VariableSpec, run_ask_tell_sync,
 };
 use minimancer_global::{
-    CmaEs, CmaEsOptions, DeOptions, DeStrategy, DifferentialEvolution, GlobalLocalPipeline,
-    LocalPolish, Nsga2, Nsga2Options, hypervolume_indicator, r2_indicator,
+    CmaEs, CmaEsOptions, DeOptions, DeStrategy, DifferentialEvolution, Nsga2, Nsga2Options,
+    hypervolume_indicator, r2_indicator,
 };
+#[cfg(feature = "parallel")]
+use minimancer_global::{GlobalLocalPipeline, LocalPolish};
+#[cfg(feature = "parallel")]
 use minimancer_local::LbfgsBOptions;
 
 fn rastrigin(x: &[f64]) -> f64 {
