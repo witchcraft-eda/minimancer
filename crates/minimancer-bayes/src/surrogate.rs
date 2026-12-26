@@ -575,16 +575,18 @@ impl IncrementalGp {
         Ok(())
     }
 
-    /// Zero-allocation posterior mean & variance prediction using `ws`.
+    /// Zero-allocation $O(N)$ posterior mean prediction that also populates `ws.k_star`
+    /// so [`Self::finish_variance_with_workspace`] can optionally compute posterior
+    /// variance without recomputing kernel entries.
     ///
     /// # Errors
     ///
-    /// Rejects wrong input length or non-finite coordinates.
-    pub fn predict_with_workspace(
+    /// Rejects wrong input length.
+    pub fn predict_mean_with_workspace(
         &self,
         x: &[f64],
         ws: &mut SurrogateWorkspace,
-    ) -> Result<GpPrediction> {
+    ) -> Result<f64> {
         if x.len() != self.dim {
             return Err(Error::DimensionMismatch {
                 expected: self.dim,
@@ -604,6 +606,40 @@ impl IncrementalGp {
             mean += k * self.alpha[i];
         }
 
+        Ok(mean)
+    }
+
+    /// Complete the $O(N^2)$ posterior variance calculation from `ws.k_star` populated
+    /// by [`Self::predict_mean_with_workspace`], exiting early the moment the exact
+    /// residual variance upper bound drops to or below `var_stop`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve failures.
+    pub fn finish_variance_bounded_with_workspace(
+        &self,
+        var_stop: f64,
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<Option<f64>> {
+        let n = self.chol.len();
+        ws.ensure_obs(n);
+        self.chol.solve_lower_variance_bounded(
+            &ws.k_star[..n],
+            self.kernel.variance(),
+            var_stop,
+            &mut ws.v[..n],
+        )
+    }
+
+    /// Complete the $O(N^2)$ posterior variance calculation from `ws.k_star` populated
+    /// by [`Self::predict_mean_with_workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve failures.
+    pub fn finish_variance_with_workspace(&self, ws: &mut SurrogateWorkspace) -> Result<f64> {
+        let n = self.chol.len();
+        ws.ensure_obs(n);
         self.chol.solve_lower(&ws.k_star[..n], &mut ws.v[..n])?;
 
         let mut v_sq = 0.0_f64;
@@ -612,7 +648,21 @@ impl IncrementalGp {
             v_sq += vi * vi;
         }
 
-        let variance = (self.kernel.variance() - v_sq).max(0.0);
+        Ok((self.kernel.variance() - v_sq).max(0.0))
+    }
+
+    /// Zero-allocation posterior mean & variance prediction using `ws`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects wrong input length or non-finite coordinates.
+    pub fn predict_with_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<GpPrediction> {
+        let mean = self.predict_mean_with_workspace(x, ws)?;
+        let variance = self.finish_variance_with_workspace(ws)?;
 
         Ok(GpPrediction {
             mean,
@@ -970,16 +1020,18 @@ impl IncrementalGek {
         Ok(())
     }
 
-    /// Predict posterior mean & variance at `x` using `ws` with zero warm allocations.
+    /// Zero-allocation $O(N d)$ posterior mean prediction that also populates `ws.k_star`
+    /// so [`Self::finish_variance_with_workspace`] can optionally evaluate posterior
+    /// variance without recomputing kernel/gradient blocks.
     ///
     /// # Errors
     ///
-    /// Rejects wrong dimension or non-finite inputs.
-    pub fn predict_with_workspace(
+    /// Rejects wrong dimension.
+    pub fn predict_mean_with_workspace(
         &self,
         x: &[f64],
         ws: &mut SurrogateWorkspace,
-    ) -> Result<GpPrediction> {
+    ) -> Result<f64> {
         let d = self.dim;
         let stride = d + 1;
 
@@ -1010,6 +1062,40 @@ impl IncrementalGek {
             }
         }
 
+        Ok(mean)
+    }
+
+    /// Complete the $O((N d)^2)$ posterior variance calculation from `ws.k_star`
+    /// populated by [`Self::predict_mean_with_workspace`], exiting early once the
+    /// exact residual variance upper bound drops to or below `var_stop`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve failures.
+    pub fn finish_variance_bounded_with_workspace(
+        &self,
+        var_stop: f64,
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<Option<f64>> {
+        let m = self.chol.len();
+        ws.ensure_obs(m);
+        self.chol.solve_lower_variance_bounded(
+            &ws.k_star[..m],
+            self.kernel.variance(),
+            var_stop,
+            &mut ws.v[..m],
+        )
+    }
+
+    /// Complete the $O((N d)^2)$ posterior variance calculation from `ws.k_star`
+    /// populated by [`Self::predict_mean_with_workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve failures.
+    pub fn finish_variance_with_workspace(&self, ws: &mut SurrogateWorkspace) -> Result<f64> {
+        let m = self.chol.len();
+        ws.ensure_obs(m);
         self.chol.solve_lower(&ws.k_star[..m], &mut ws.v[..m])?;
 
         let mut v_sq = 0.0_f64;
@@ -1018,7 +1104,21 @@ impl IncrementalGek {
             v_sq += vi * vi;
         }
 
-        let variance = (self.kernel.variance() - v_sq).max(0.0);
+        Ok((self.kernel.variance() - v_sq).max(0.0))
+    }
+
+    /// Predict posterior mean & variance at `x` using `ws` with zero warm allocations.
+    ///
+    /// # Errors
+    ///
+    /// Rejects wrong dimension or non-finite inputs.
+    pub fn predict_with_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<GpPrediction> {
+        let mean = self.predict_mean_with_workspace(x, ws)?;
+        let variance = self.finish_variance_with_workspace(ws)?;
 
         Ok(GpPrediction {
             mean,
@@ -1118,6 +1218,52 @@ pub enum SurrogateModel {
 }
 
 impl SurrogateModel {
+    /// Predict posterior mean in $O(M)$ using reusable scratch (populating `ws.k_star`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates prediction errors.
+    pub fn predict_mean_with_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<f64> {
+        match self {
+            Self::Gp(gp) => gp.predict_mean_with_workspace(x, ws),
+            Self::Gek(gek) => gek.predict_mean_with_workspace(x, ws),
+        }
+    }
+
+    /// Finish posterior variance with an exact early exit whenever the variance is
+    /// certified `<= var_stop`, returning `Ok(None)` on early certification.
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve errors.
+    pub fn finish_variance_bounded_with_workspace(
+        &self,
+        var_stop: f64,
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<Option<f64>> {
+        match self {
+            Self::Gp(gp) => gp.finish_variance_bounded_with_workspace(var_stop, ws),
+            Self::Gek(gek) => gek.finish_variance_bounded_with_workspace(var_stop, ws),
+        }
+    }
+
+    /// Finish $O(M^2)$ posterior variance using `ws.k_star` populated by
+    /// [`Self::predict_mean_with_workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates triangular solve errors.
+    pub fn finish_variance_with_workspace(&self, ws: &mut SurrogateWorkspace) -> Result<f64> {
+        match self {
+            Self::Gp(gp) => gp.finish_variance_with_workspace(ws),
+            Self::Gek(gek) => gek.finish_variance_with_workspace(ws),
+        }
+    }
+
     /// Predict posterior mean and variance using reusable scratch.
     ///
     /// # Errors
@@ -1131,6 +1277,23 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.predict_with_workspace(x, ws),
             Self::Gek(gek) => gek.predict_with_workspace(x, ws),
+        }
+    }
+
+    /// Prior marginal standard deviation $\sqrt{k(0)}$ — exact upper bound on posterior std.
+    #[inline]
+    #[must_use]
+    pub fn prior_std(&self) -> f64 {
+        self.kernel().variance().max(0.0).sqrt()
+    }
+
+    /// Number of Cholesky matrix rows (`N` for GP, `N * (dim + 1)` for GEK).
+    #[inline]
+    #[must_use]
+    pub fn obs_rows(&self) -> usize {
+        match self {
+            Self::Gp(gp) => gp.len(),
+            Self::Gek(gek) => gek.chol.len(),
         }
     }
 

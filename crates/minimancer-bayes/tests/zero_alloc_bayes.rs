@@ -6,7 +6,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use broomstick_interpolation::GpKernel;
-use minimancer_bayes::{IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateWorkspace};
+use broomstick_stats::acquisition::ActiveLearningCriterion;
+use broomstick_stats::qmc::OwenSobol;
+use minimancer_bayes::{
+    HighSigmaScreenWorkspace, IncrementalCholesky, IncrementalGek, IncrementalGp, SurrogateModel,
+    SurrogateWorkspace, screen_gp_pool_with_workspace,
+};
 
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
@@ -126,4 +131,26 @@ fn incremental_cholesky_and_surrogate_hot_loops_perform_zero_heap_allocations() 
     });
 
     assert!(gek_pred.mean.is_finite() && gek_pred.variance >= 0.0);
+
+    // Zero-allocation high-sigma streaming surrogate screening (100,000 Gaussian samples)!
+    let surr = SurrogateModel::Gp(gp);
+    let mut screen_ws = HighSigmaScreenWorkspace::with_capacity(64, 2, 64, 8);
+    let mut qmc = OwenSobol::new(2, 99).unwrap();
+
+    let summary = assert_zero_allocs("high_sigma 100k streaming GP screen", || {
+        screen_gp_pool_with_workspace(
+            &surr,
+            2,
+            100_000,
+            0.0,
+            2.0,
+            ActiveLearningCriterion::EchardU,
+            99,
+            Some(&mut qmc),
+            &mut screen_ws,
+        )
+        .unwrap()
+    });
+
+    assert_eq!(summary.screened, 100_000);
 }

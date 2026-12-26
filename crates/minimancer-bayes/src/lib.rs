@@ -11,6 +11,7 @@ extern crate std;
 pub mod acquisition;
 pub mod bo;
 pub mod cholesky_inc;
+pub mod high_sigma;
 pub mod mobo;
 pub mod multifidelity;
 pub mod surrogate;
@@ -18,6 +19,11 @@ pub mod surrogate;
 pub use acquisition::{AcquisitionKind, AcquisitionOptOptions, maximize_acquisition};
 pub use bo::{BayesianOptimizer, BoCheckpoint, BoOptions, TurboOptions};
 pub use cholesky_inc::IncrementalCholesky;
+pub use high_sigma::{
+    ActiveHighSigmaEstimator, FailureSample, HighSigmaCheckpoint, HighSigmaMethod,
+    HighSigmaOptions, HighSigmaReport, HighSigmaScreenWorkspace, OffenderRank,
+    StreamingScreenSummary, screen_gp_pool_with_workspace,
+};
 pub use minimancer_core as core;
 pub use mobo::{MoboCheckpoint, MoboOptions, MultiObjectiveBayesianOptimizer};
 pub use multifidelity::{MfBoCheckpoint, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions};

@@ -325,6 +325,59 @@ impl IncrementalCholesky {
         Ok(())
     }
 
+    /// Solve $L v = b$ while tracking the monotonically decreasing exact GP
+    /// posterior variance upper bound $\sigma_f^2 - \sum_{j \le i} v_j^2$,
+    /// returning `Ok(None)` the instant the residual variance drops to or below
+    /// `var_stop` (100% mathematically exact early exit, zero heap allocations!).
+    ///
+    /// Returns `Ok(Some(variance))` if the final posterior variance exceeds `var_stop`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects mismatched slice lengths.
+    pub fn solve_lower_variance_bounded(
+        &self,
+        b: &[f64],
+        prior_var: f64,
+        var_stop: f64,
+        out: &mut [f64],
+    ) -> Result<Option<f64>> {
+        let n = self.n;
+
+        if b.len() != n || out.len() != n {
+            return Err(Error::DimensionMismatch {
+                expected: n,
+                actual: b.len().min(out.len()),
+            });
+        }
+
+        let cap = self.capacity;
+        let mut rem_var = prior_var;
+
+        if rem_var <= var_stop {
+            return Ok(None);
+        }
+
+        for i in 0..n {
+            let mut sum = b[i];
+            let row_off = i * cap;
+
+            for j in 0..i {
+                sum -= self.lower[row_off + j] * out[j];
+            }
+
+            let vi = sum * self.inv_diag[i];
+            out[i] = vi;
+            rem_var -= vi * vi;
+
+            if rem_var <= var_stop {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some(rem_var.max(0.0)))
+    }
+
     /// Solve $L^\top x = y$ in $O(N^2)$ flops writing into `out` (`len == self.len()`)
     /// with zero heap allocations.
     ///
