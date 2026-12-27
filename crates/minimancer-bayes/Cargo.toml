@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
-keywords = ["bayesian-optimization", "kriging", "gek", "high-sigma", "ak-mcs"]
+keywords = ["bayesian", "kriging", "gek", "high-sigma", "ak-mcs"]
 description = "Multi-fidelity gradient-enhanced Bayesian optimization (GEK/MF-GEK/qNEHVI/TuRBO) and Solido-class active-learning high-sigma estimation"
 
 [lints]

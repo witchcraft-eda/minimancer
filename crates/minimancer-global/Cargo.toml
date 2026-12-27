@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
-keywords = ["optimization", "differential-evolution", "cma-es", "nsga2", "pareto"]
+keywords = ["optimization", "evolutionary", "cma-es", "nsga2", "pareto"]
 description = "Parallel evolutionary (DE/SHADE/L-SHADE), active CMA-ES, constrained NSGA-II Pareto, and hybrid global-local optimizers"
 
 [lints]
