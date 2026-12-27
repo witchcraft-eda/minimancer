@@ -35,10 +35,10 @@ broomstick-views = { version = "0.5.0", default-features = false }
 cauldrun-cluster = "0.3.0"
 cauldrun-core = { version = "0.3.0", default-features = false }
 cauldrun-scheduler = "0.3.0"
-gemmstone-core = { version = "0.4.0", default-features = false }
-gemmstone-dense = { version = "0.4.0", default-features = false }
-gemmstone-matrix = { version = "0.4.0", default-features = false }
-gemmstone-sparse = { version = "0.4.0", default-features = false }
+gemmstone-core = { version = "0.5.0", default-features = false }
+gemmstone-dense = { version = "0.5.0", default-features = false }
+gemmstone-matrix = { version = "0.5.0", default-features = false }
+gemmstone-sparse = { version = "0.5.0", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = { version = "2", default-features = false }
