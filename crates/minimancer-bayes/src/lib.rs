@@ -13,6 +13,7 @@ pub mod bo;
 pub mod cholesky_inc;
 pub mod high_sigma;
 pub mod mobo;
+mod mobo_boxes;
 pub mod multifidelity;
 pub mod nystrom;
 pub mod surrogate;

@@ -4,12 +4,21 @@
 use libfuzzer_sys::fuzz_target;
 use minimancer::{
     ActiveHighSigmaEstimator, AskTellSolver, BayesianOptimizer, BoCheckpoint, CmaEs,
-    CmaEsCheckpoint, DeCheckpoint, DifferentialEvolution, HighSigmaCheckpoint, MfBoCheckpoint,
-    MoboCheckpoint, MultiFidelityBayesianOptimizer, MultiObjectiveBayesianOptimizer, Nsga2,
-    Nsga2Checkpoint,
+    CmaEsCheckpoint, DeCheckpoint, DesignSpace, DifferentialEvolution, HighSigmaCheckpoint,
+    MfBoCheckpoint, MoboCheckpoint, MultiFidelityBayesianOptimizer,
+    MultiObjectiveBayesianOptimizer, Nsga2, Nsga2Checkpoint, NystromGp,
 };
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(space) = serde_json::from_slice::<DesignSpace>(data) {
+        let _ = space.lower_bounds();
+    }
+
+    if let Ok(gp) = serde_json::from_slice::<NystromGp>(data) {
+        let q = vec![0.5_f64; gp.dim().min(32)];
+        let _ = gp.predict(&q);
+    }
+
     if let Ok(cp) = serde_json::from_slice::<BoCheckpoint>(data) {
         let _ = BayesianOptimizer::from_checkpoint(cp);
     }

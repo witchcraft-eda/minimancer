@@ -53,11 +53,16 @@ fuzz_target!(|data: &[u8]| {
             .with_max_boxes(128),
     );
 
-    if let Ok(opt) = solver.minimize([iv0, iv1], EvalBudget::default(), &NoStop, |x| {
-        let t0 = &x[0] - &MultiTaylorModel::constant(c0)?;
-        let t1 = &x[1] - &MultiTaylorModel::constant(c1)?;
-        Ok(&t0.square() + &t1.square())
-    }) {
+    if let Ok(opt) = solver.minimize(
+        [iv0, iv1],
+        EvalBudget::default(),
+        &NoStop,
+        |x: &[MultiTaylorModel<f64, 2, 2>; 2]| {
+            let t0 = &x[0] - &MultiTaylorModel::constant(c0)?;
+            let t1 = &x[1] - &MultiTaylorModel::constant(c1)?;
+            Ok(&t0.square() + &t1.square())
+        },
+    ) {
         // Soundness invariant: witness point value must never violate the certified lower bound!
         let w = opt.witness_point;
         let f_w = (w[0] - c0).powi(2) + (w[1] - c1).powi(2);

@@ -341,3 +341,96 @@ fn derivative_checker_verifies_central_fd_complex_step_and_jacobians() {
     let rep_jac = checker.check_jacobian(&RosenJac, &[-0.8, 1.3]).unwrap();
     assert!(rep_jac.passed, "Jacobian check failed: {rep_jac:?}");
 }
+
+#[test]
+fn bobyqa_solve_in_space_optimizes_mixed_integer_and_e96_eda_sizing() {
+    use minimancer_core::{DesignSpace, ESeries, VariableSpec};
+    use std::cell::RefCell;
+
+    // 5-var mixed analog OTA sizing domain:
+    //   x[0] = I_bias (LogScale continuous, 1 uA .. 1 mA)
+    //   x[1] = W_in   (50 nm manufacturing grid, 0.5 um .. 10 um)
+    //   x[2] = nf     (transistor finger count, 1..=16)
+    //   x[3] = NFIN   (FinFET fin count, 2..=24)
+    //   x[4] = R_load (IEC E96 1% resistor, 1 kOhm .. 100 kOhm)
+    let space = DesignSpace::new(vec![
+        VariableSpec::log_scale(1.0e-6, 1.0e-3).with_name("i_bias"),
+        VariableSpec::grid(0.5e-6, 10.0e-6, 50.0e-9).with_name("w_in"),
+        VariableSpec::fingers(1, 16).with_name("nf"),
+        VariableSpec::finfet_nfin(2, 24).with_name("nfin"),
+        VariableSpec::e_series(ESeries::E96, 1.0e3, 100.0e3)
+            .unwrap()
+            .with_name("r_load"),
+    ])
+    .unwrap();
+
+    let target = [25.0e-6, 4.25e-6, 8.0, 11.0, 14.7e3];
+    let target_u = space.encode(&target).unwrap();
+    let seen_invalid = RefCell::new(false);
+
+    // Coupled mixed-integer quadratic-like OTA FoM loss minimized uniquely at `target`.
+    let problem = FnObjective::new(5, |x: &[f64]| {
+        // Verify every single trial evaluation handed to the simulator is 100% snapped!
+        let mut snapped = x.to_vec();
+        space.snap_into(&mut snapped).unwrap();
+
+        for (&a, &b) in x.iter().zip(&snapped) {
+            if (a - b).abs() > 1e-12 * b.abs().max(1.0) {
+                *seen_invalid.borrow_mut() = true;
+            }
+        }
+
+        let u = space.encode(x).unwrap();
+        let d0 = u[0] - target_u[0];
+        let d1 = u[1] - target_u[1];
+        let d2 = u[2] - target_u[2];
+        let d3 = u[3] - target_u[3];
+        let d4 = u[4] - target_u[4];
+
+        // Include cross-coupling between I_bias, nf, NFIN, and R_load.
+        Ok(4.0 * d0 * d0
+            + 3.0 * d1 * d1
+            + 5.0 * d2 * d2
+            + 4.5 * d3 * d3
+            + 3.5 * d4 * d4
+            + 1.2 * d0 * d2
+            - 0.8 * d1 * d4
+            + 0.6 * d2 * d3)
+    });
+
+    let x0 = [180.0e-6, 1.2e-6, 2.0, 4.0, 3.01e3];
+    let bobyqa = Bobyqa::new(BobyqaOptions {
+        rho_beg: 0.25,
+        rho_end: 1e-5,
+        max_evaluations: 400,
+        ..BobyqaOptions::default()
+    });
+
+    let res = bobyqa
+        .solve_in_space(&space, &problem, &x0, &NoStop)
+        .unwrap();
+
+    assert!(
+        !*seen_invalid.borrow(),
+        "Bobyqa::solve_in_space passed an unsnapped/off-grid point to the simulator!"
+    );
+    assert!(
+        res.value < 1e-4,
+        "Bobyqa::solve_in_space failed to converge on mixed EDA sizing: val={}, x={:?}",
+        res.value,
+        res.x
+    );
+    assert!(
+        (res.x[0] - target[0]).abs() / target[0] < 0.02,
+        "I_bias={:?}",
+        res.x
+    );
+    assert!((res.x[1] - target[1]).abs() <= 50.1e-9, "W_in={:?}", res.x);
+    assert_eq!(res.x[2], 8.0, "nf={:?}", res.x);
+    assert_eq!(res.x[3], 11.0, "NFIN={:?}", res.x);
+    assert!(
+        (res.x[4] - 14.7e3).abs() < 1e-6,
+        "R_load should snap to exact E96 14.7k: got {}",
+        res.x[4]
+    );
+}

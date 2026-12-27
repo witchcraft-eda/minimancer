@@ -443,7 +443,7 @@ fn insert_top_k(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_acq_scalar(
+pub(crate) fn eval_acq_scalar(
     obj_surrogate: &SurrogateModel,
     constraint_surrogates: &[SurrogateModel],
     best_feasible: Option<f64>,

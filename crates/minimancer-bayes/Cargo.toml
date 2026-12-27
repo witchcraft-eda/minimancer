@@ -23,6 +23,8 @@ alloc = [
     "minimancer-local/alloc",
     "broomstick-core/alloc",
     "broomstick-stats/alloc",
+    "gemmstone-core/alloc",
+    "gemmstone-lowrank/alloc",
     "serde?/alloc",
 ]
 std = [
@@ -32,6 +34,8 @@ std = [
     "broomstick-core/std",
     "broomstick-interpolation/std",
     "broomstick-stats/std",
+    "gemmstone-core/std",
+    "gemmstone-lowrank/std",
     "serde?/std",
 ]
 parallel = [
@@ -54,6 +58,8 @@ broomstick-interpolation.workspace = true
 broomstick-stats = { workspace = true, features = ["alloc"] }
 cauldrun-core = { workspace = true, features = ["alloc"], optional = true }
 cauldrun-scheduler = { workspace = true, optional = true }
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-lowrank = { workspace = true, features = ["alloc"] }
 minimancer-core = { workspace = true, features = ["alloc"] }
 minimancer-local = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, optional = true, features = ["derive", "alloc"] }

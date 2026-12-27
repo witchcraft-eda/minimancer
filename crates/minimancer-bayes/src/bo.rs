@@ -16,7 +16,9 @@ use minimancer_core::{
     TerminationReason, TrialEvaluation, TrialStatus,
 };
 
-use crate::acquisition::{AcquisitionKind, AcquisitionOptOptions, maximize_acquisition};
+use crate::acquisition::{
+    AcquisitionKind, AcquisitionOptOptions, eval_acq_scalar, maximize_acquisition,
+};
 use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
 
 /// Configuration for `TuRBO`-style trust-region Bayesian optimization
@@ -457,21 +459,17 @@ impl BayesianOptimizer {
             }
         }
 
-        let mut lo = vec![0.0_f64; d];
-        let mut hi = vec![1.0_f64; d];
+        let mut half_widths = vec![0.0_f64; d];
 
         for j in 0..d {
-            let half = 0.5 * (turbo.length * weights[j]).min(1.0);
-            lo[j] = (center[j] - half).clamp(0.0, 1.0);
-            hi[j] = (center[j] + half).clamp(0.0, 1.0);
-
-            if hi[j] - lo[j] < 1e-6 {
-                lo[j] = (center[j] - 0.05).max(0.0);
-                hi[j] = (center[j] + 0.05).min(1.0);
-            }
+            half_widths[j] = 0.5 * (turbo.length * weights[j]).min(1.0);
         }
 
-        (lo, hi)
+        // Enforce rounding-aware discrete step floor so TuRBO trust regions never
+        // freeze inside a single integer / grid / E-series rounding cell!
+        self.space
+            .rounding_aware_box(center, &half_widths)
+            .unwrap_or_else(|_| (vec![0.0_f64; d], vec![1.0_f64; d]))
     }
 
     fn update_turbo(&mut self, val: f64, feasible: bool) {
@@ -542,9 +540,54 @@ impl AskTellSolver for BayesianOptimizer {
         let mut out = Vec::with_capacity(batch_size);
 
         // Drain initial DOE / TuRBO restart points first.
+        let has_discrete = self.space.has_discrete();
+
         while out.len() < batch_size && !self.init_queue.is_empty() {
-            let unit = self.init_queue.remove(0);
-            let point = self.space.decode(&unit)?;
+            let raw_unit = self.init_queue.remove(0);
+            let (mut unit, mut point) = if has_discrete {
+                self.space.snap_unit(&raw_unit)?
+            } else {
+                let p = self.space.decode(&raw_unit)?;
+                (raw_unit, p)
+            };
+
+            if has_discrete
+                && self
+                    .observations
+                    .iter()
+                    .map(|o| o.unit.as_slice())
+                    .chain(self.pending.iter().map(|c| c.unit_point.as_slice()))
+                    .any(|existing| l2_dist_sq(existing, &unit) < 1e-10)
+            {
+                let d = self.space.dim();
+
+                for attempt in 0..16_usize {
+                    let axis = ((self.rng.next_u64() as usize) + attempt) % d;
+                    let var = &self.space.variables()[axis];
+
+                    if var.is_continuous() {
+                        unit[axis] = self.rng.next_f64();
+                    } else {
+                        let step = if (attempt & 1) == 0 { 1_i64 } else { -1_i64 };
+                        unit[axis] = var.step_discrete(unit[axis], step);
+                    }
+
+                    let (su, sp) = self.space.snap_unit(&unit)?;
+
+                    if !self
+                        .observations
+                        .iter()
+                        .map(|o| o.unit.as_slice())
+                        .chain(self.pending.iter().map(|c| c.unit_point.as_slice()))
+                        .any(|existing| l2_dist_sq(existing, &su) < 1e-10)
+                    {
+                        unit = su;
+                        point = sp;
+                        break;
+                    }
+                }
+            }
+
             let id = self.next_id;
             self.next_id += 1;
 
@@ -593,11 +636,34 @@ impl AskTellSolver for BayesianOptimizer {
 
         let (lo, hi) = self.search_box();
         let best_feas = self.best_feasible_value();
-        let extra_seeds: Vec<Vec<f64>> = self
+        let mut extra_seeds: Vec<Vec<f64>> = self
             .best
             .as_ref()
             .map(|b| vec![b.unit_point.clone()])
             .unwrap_or_default();
+
+        // Seed multi-start acquisition optimization with exact ±1 discrete neighbors
+        // of the incumbent inside the rounding-aware trust region!
+        if has_discrete && let Some(ref b) = self.best {
+            for (j, var) in self.space.variables().iter().enumerate() {
+                if var.is_continuous() {
+                    continue;
+                }
+
+                for dir in [-1_i64, 1_i64] {
+                    let stepped = var.step_discrete(b.unit_point[j], dir);
+
+                    if (stepped - b.unit_point[j]).abs() > 1e-12
+                        && stepped >= lo[j] - 1e-12
+                        && stepped <= hi[j] + 1e-12
+                    {
+                        let mut nb = b.unit_point.clone();
+                        nb[j] = stepped.clamp(lo[j], hi[j]);
+                        extra_seeds.push(nb);
+                    }
+                }
+            }
+        }
 
         // Kriging Believer fantasy loop for parallel batch size q >= 1 using O(N^2) incremental appends!
         let mut fantasy_obj = base_obj;
@@ -606,10 +672,11 @@ impl AskTellSolver for BayesianOptimizer {
             (self.observations.len() + batch_size + 4) * (self.space.dim() + 1),
             self.space.dim(),
         );
+        let mut specs_buf = Vec::with_capacity(self.options.num_constraints);
 
         while out.len() < batch_size {
             let acq_seed = self.rng.next_u64();
-            let (mut cand_u, _) = maximize_acquisition(
+            let (raw_cand_u, _) = maximize_acquisition(
                 &fantasy_obj,
                 &fantasy_cons,
                 best_feas,
@@ -621,27 +688,128 @@ impl AskTellSolver for BayesianOptimizer {
                 acq_seed,
             )?;
 
-            // Avoid near-duplicate evaluation by jittering if too close to any observed/batch point.
-            let is_dup = self
-                .observations
-                .iter()
-                .map(|o| o.unit.as_slice())
-                .chain(out.iter().map(|c| c.unit_point.as_slice()))
-                .any(|existing| l2_dist_sq(existing, &cand_u) < 1e-10);
+            // Snap discrete/grid coordinates BEFORE duplicate detection so two continuous
+            // proposals in the same rounding cell are caught immediately!
+            let (mut cand_u, mut point) = if has_discrete {
+                self.space.snap_unit(&raw_cand_u)?
+            } else {
+                let p = self.space.decode(&raw_cand_u)?;
+                (raw_cand_u, p)
+            };
 
-            if is_dup {
+            let is_dup = |u: &[f64]| -> bool {
+                self.observations
+                    .iter()
+                    .map(|o| o.unit.as_slice())
+                    .chain(self.pending.iter().map(|c| c.unit_point.as_slice()))
+                    .chain(out.iter().map(|c| c.unit_point.as_slice()))
+                    .any(|existing| l2_dist_sq(existing, u) < 1e-10)
+            };
+
+            if has_discrete {
+                // Rounding-aware acquisition polish: evaluate exact acquisition at the
+                // snapped L-BFGS-B proposal (if unseen) AND all unseen ±1 discrete neighbors
+                // around both the proposal and the incumbent inside [lo, hi], picking the
+                // highest-acquisition unseen canonical discrete cell!
+                let mut best_alt: Option<(Vec<f64>, Vec<f64>, f64)> = None;
+
+                if !is_dup(&cand_u) {
+                    let score = eval_acq_scalar(
+                        &fantasy_obj,
+                        &fantasy_cons,
+                        best_feas,
+                        self.options.acquisition,
+                        &cand_u,
+                        &mut ws,
+                        &mut specs_buf,
+                    )
+                    .unwrap_or(f64::NEG_INFINITY);
+                    best_alt = Some((cand_u.clone(), point.clone(), score));
+                }
+
+                let mut anchors = vec![cand_u.clone()];
+
+                if let Some(ref b) = self.best {
+                    anchors.push(b.unit_point.clone());
+                }
+
+                let dirs: &[i64] = if is_dup(&cand_u) {
+                    &[-1_i64, 1_i64, -2_i64, 2_i64]
+                } else {
+                    &[-1_i64, 1_i64]
+                };
+
+                for anchor in &anchors {
+                    for (j, var) in self.space.variables().iter().enumerate() {
+                        if var.is_continuous() {
+                            continue;
+                        }
+
+                        for &dir in dirs {
+                            let stepped = var.step_discrete(anchor[j], dir);
+
+                            if (stepped - anchor[j]).abs() <= 1e-12
+                                || stepped < lo[j] - 1e-12
+                                || stepped > hi[j] + 1e-12
+                            {
+                                continue;
+                            }
+
+                            let mut trial_u = anchor.clone();
+                            trial_u[j] = stepped;
+                            let (su, sp) = self.space.snap_unit(&trial_u)?;
+
+                            if is_dup(&su) {
+                                continue;
+                            }
+
+                            let score = eval_acq_scalar(
+                                &fantasy_obj,
+                                &fantasy_cons,
+                                best_feas,
+                                self.options.acquisition,
+                                &su,
+                                &mut ws,
+                                &mut specs_buf,
+                            )
+                            .unwrap_or(f64::NEG_INFINITY);
+
+                            if best_alt.as_ref().is_none_or(|b| score > b.2) {
+                                best_alt = Some((su, sp, score));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((su, sp, _)) = best_alt {
+                    cand_u = su;
+                    point = sp;
+                } else {
+                    // Fallback: random discrete/continuous probes inside [lo, hi].
+                    for _ in 0..32_usize {
+                        let mut trial_u = vec![0.0_f64; self.space.dim()];
+
+                        for j in 0..self.space.dim() {
+                            trial_u[j] = lo[j] + (hi[j] - lo[j]) * self.rng.next_f64();
+                        }
+
+                        let (su, sp) = self.space.snap_unit(&trial_u)?;
+
+                        if !is_dup(&su) {
+                            cand_u = su;
+                            point = sp;
+                            break;
+                        }
+                    }
+                }
+            } else if is_dup(&cand_u) {
                 for j in 0..self.space.dim() {
                     let span = (hi[j] - lo[j]).max(0.05);
                     cand_u[j] =
                         (cand_u[j] + 0.05 * span * self.rng.next_normal()).clamp(lo[j], hi[j]);
                 }
-            }
 
-            // For mixed discrete/grid spaces, snap physical coordinates and re-encode cleanly.
-            let point = self.space.decode(&cand_u)?;
-
-            if self.space.has_discrete() {
-                cand_u = self.space.encode(&point)?;
+                point = self.space.decode(&cand_u)?;
             }
 
             // Kriging Believer fantasy conditioning for subsequent batch members (q > 1).

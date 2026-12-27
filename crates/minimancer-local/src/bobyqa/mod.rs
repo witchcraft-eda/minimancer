@@ -19,7 +19,8 @@ use self::model::{
 use gemmstone_core::{MemBuffer, StackReq};
 use gemmstone_dense::{Col, Mat, PivotedLdltWorkspace};
 use minimancer_core::{
-    Bounds, Error, Objective, OptimizationResult, Result, StopSignal, TerminationReason,
+    Bounds, DesignSpace, Error, Objective, OptimizationResult, Result, StopSignal,
+    TerminationReason,
 };
 
 /// Configuration for [`Bobyqa`].
@@ -481,6 +482,545 @@ impl Bobyqa {
         Ok(OptimizationResult {
             x: x_best,
             value: ws.f_vals[k_best],
+            grad_norm: g_norm,
+            constraint_violation: 0.0,
+            evaluations,
+            gradient_evaluations: 0,
+            iterations,
+            termination,
+        })
+    }
+
+    /// Minimize `problem` directly over a mixed-type [`DesignSpace`] (`Continuous`,
+    /// `LogScale`, snapped `Grid`, `Integer` `nf`/`m`/`NFIN`, `Categorical`, and
+    /// `DiscreteSet` / IEC `E24`/`E96` passives) using **rounding-aware trust regions**.
+    ///
+    /// Operates in normalized `[0, 1]^d` coordinates with discrete-step-floored
+    /// interpolation stencils, canonical snapped trial evaluation, model-guided
+    /// discrete escape when continuous `TRSBOX` collapses onto an existing rounding
+    /// cell, and a final exact `±1` discrete-coordinate neighborhood polish (coupled
+    /// with continuous local refinement whenever any discrete coordinate improves).
+    ///
+    /// Every returned solution `res.x` is guaranteed to lie strictly on valid
+    /// snapped domain values (`space.snap_into` is a no-op on `res.x`).
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid options, mismatched dimensions, non-finite inputs, or
+    /// objective evaluation failures.
+    pub fn solve_in_space<P, S>(
+        &self,
+        space: &DesignSpace,
+        problem: &P,
+        x0_phys: &[f64],
+        stop: &S,
+    ) -> Result<OptimizationResult>
+    where
+        P: Objective + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let n = problem.dim();
+
+        if space.dim() != n || x0_phys.len() != n {
+            return Err(Error::DimensionMismatch {
+                expected: n,
+                actual: if space.dim() != n {
+                    space.dim()
+                } else {
+                    x0_phys.len()
+                },
+            });
+        }
+
+        if !self.options.rho_beg.is_finite()
+            || !self.options.rho_end.is_finite()
+            || self.options.rho_beg <= 0.0
+            || self.options.rho_end <= 0.0
+            || self.options.rho_end > self.options.rho_beg
+        {
+            return Err(Error::InvalidParameter(
+                "BOBYQA requires 0 < rho_end <= rho_beg",
+            ));
+        }
+
+        let max_npt = (n + 1) * (n + 2) / 2;
+        let npt = self
+            .options
+            .num_interpolation_points
+            .unwrap_or(2 * n + 1)
+            .clamp(n + 2, max_npt);
+        let mut ws = BobyqaWorkspace::new(n, npt)?;
+        let unit_bounds = Bounds::new(vec![0.0_f64; n], vec![1.0_f64; n])?;
+        let bounds = Some(&unit_bounds);
+
+        let mut rho = self.options.rho_beg.min(0.45);
+        let rho_end = self.options.rho_end.min(0.5 * rho);
+        let mut delta = rho;
+
+        let mut u_raw = vec![0.0_f64; n];
+        let mut x_phys = vec![0.0_f64; n];
+        space.encode_into(x0_phys, &mut u_raw)?;
+        space.snap_unit_into(&u_raw, &mut ws.x_base, &mut x_phys)?;
+        ws.x_center.copy_from_slice(&ws.x_base);
+
+        let mut evaluations = 0usize;
+
+        ws.points[0..n].copy_from_slice(&ws.x_base);
+        ws.f_vals[0] = problem.eval(&x_phys)?;
+        evaluations += 1;
+
+        let mut k_best = 0usize;
+        let mut best_u = ws.x_base.clone();
+        let mut best_phys = x_phys.clone();
+        let mut best_val = ws.f_vals[0];
+        let mut next_pt = 1usize;
+
+        // First n interpolation points: rounding-aware positive steps along each axis.
+        for j in 0..n {
+            if next_pt >= npt {
+                break;
+            }
+
+            u_raw.copy_from_slice(&ws.x_base);
+            let var = &space.variables()[j];
+
+            if let Some(step_u) = var.unit_step_at(ws.x_base[j])
+                && step_u > 0.0
+            {
+                let k_step = ((rho / step_u).round() as i64).max(1);
+                let u_plus = var.step_discrete(ws.x_base[j], k_step);
+
+                u_raw[j] = if (u_plus - ws.x_base[j]).abs() > 1e-12 {
+                    u_plus
+                } else {
+                    var.step_discrete(ws.x_base[j], -k_step)
+                };
+            } else {
+                let step = feasible_axis_step(ws.x_base[j], rho, bounds, j);
+                u_raw[j] = (ws.x_base[j] + step).clamp(0.0, 1.0);
+            }
+
+            let off = next_pt * n;
+            space.snap_unit_into(&u_raw, &mut ws.points[off..off + n], &mut x_phys)?;
+
+            let fv = problem.eval(&x_phys)?;
+            ws.f_vals[next_pt] = fv;
+            evaluations += 1;
+
+            if fv < ws.f_vals[k_best] {
+                k_best = next_pt;
+            }
+
+            if fv < best_val {
+                best_val = fv;
+                best_u.copy_from_slice(&ws.points[off..off + n]);
+                best_phys.copy_from_slice(&x_phys);
+            }
+
+            next_pt += 1;
+        }
+
+        // Next n interpolation points: rounding-aware opposite directions.
+        for j in 0..n {
+            if next_pt >= npt {
+                break;
+            }
+
+            u_raw.copy_from_slice(&ws.x_base);
+            let first_step = ws.points[(j + 1) * n + j] - ws.x_base[j];
+            let var = &space.variables()[j];
+
+            if let Some(step_u) = var.unit_step_at(ws.x_base[j])
+                && step_u > 0.0
+            {
+                let k_step = ((rho / step_u).round() as i64).max(1);
+                let dir = if first_step >= 0.0 { -1_i64 } else { 1_i64 };
+                let u_opp = var.step_discrete(ws.x_base[j], dir * k_step);
+
+                u_raw[j] = if (u_opp - ws.x_base[j]).abs() > 1e-12 {
+                    u_opp
+                } else {
+                    var.step_discrete(ws.x_base[j], -dir * (2 * k_step))
+                };
+            } else {
+                let step = opposite_axis_step(ws.x_base[j], first_step, rho, bounds, j);
+                u_raw[j] = (ws.x_base[j] + step).clamp(0.0, 1.0);
+            }
+
+            let off = next_pt * n;
+            space.snap_unit_into(&u_raw, &mut ws.points[off..off + n], &mut x_phys)?;
+
+            let fv = problem.eval(&x_phys)?;
+            ws.f_vals[next_pt] = fv;
+            evaluations += 1;
+
+            if fv < ws.f_vals[k_best] {
+                k_best = next_pt;
+            }
+
+            if fv < best_val {
+                best_val = fv;
+                best_u.copy_from_slice(&ws.points[off..off + n]);
+                best_phys.copy_from_slice(&x_phys);
+            }
+
+            next_pt += 1;
+        }
+
+        // Extra points beyond 2n+1: pairwise combinations of snapped axis offsets.
+        'diag: for i in 0..n {
+            for j in (i + 1)..n {
+                if next_pt >= npt {
+                    break 'diag;
+                }
+
+                u_raw.copy_from_slice(&ws.x_base);
+                u_raw[i] = ws.points[(i + 1) * n + i];
+                u_raw[j] = ws.points[(j + 1) * n + j];
+
+                let off = next_pt * n;
+                space.snap_unit_into(&u_raw, &mut ws.points[off..off + n], &mut x_phys)?;
+
+                let fv = problem.eval(&x_phys)?;
+                ws.f_vals[next_pt] = fv;
+                evaluations += 1;
+
+                if fv < ws.f_vals[k_best] {
+                    k_best = next_pt;
+                }
+
+                if fv < best_val {
+                    best_val = fv;
+                    best_u.copy_from_slice(&ws.points[off..off + n]);
+                    best_phys.copy_from_slice(&x_phys);
+                }
+
+                next_pt += 1;
+            }
+        }
+
+        ws.h_model.fill(0.0);
+        ws.g_model.fill(0.0);
+        let _ = rebuild_kkt_and_model(&mut ws, k_best, rho);
+
+        let has_discrete = space.has_discrete();
+        let mut iterations = 0usize;
+        let mut termination = TerminationReason::BudgetExhausted;
+        let mut consec_reject = 0usize;
+
+        while iterations < self.options.max_iterations && evaluations < self.options.max_evaluations
+        {
+            stop.wait_if_paused();
+
+            if stop.is_cancelled() {
+                termination = TerminationReason::Cancelled;
+                break;
+            }
+
+            let best_off = k_best * n;
+            ws.x_opt.copy_from_slice(&ws.points[best_off..best_off + n]);
+            let f_opt = ws.f_vals[k_best];
+
+            shift_model_center(&mut ws, k_best);
+
+            let pred_red = solve_box_trust_region_trsbox(&mut ws, bounds, delta);
+            let s_norm = l2_norm(&ws.s_step);
+
+            if s_norm < 0.5 * rho {
+                if let Some(far_idx) =
+                    farthest_point_index(&ws, k_best, (2.0 * delta).max(2.5 * rho))
+                {
+                    if evaluations < self.options.max_evaluations {
+                        let refresh_rad = (0.5 * delta).max(rho);
+                        altmov_geometry_refresh(&mut ws, k_best, far_idx, refresh_rad, bounds);
+
+                        u_raw.copy_from_slice(&ws.alt_best);
+
+                        if space
+                            .snap_unit_into(&u_raw, &mut ws.alt_best, &mut x_phys)
+                            .is_ok()
+                            && let Ok(fv) = problem.eval(&x_phys)
+                        {
+                            evaluations += 1;
+
+                            if fv < best_val {
+                                best_val = fv;
+                                best_u.copy_from_slice(&ws.alt_best);
+                                best_phys.copy_from_slice(&x_phys);
+                            }
+
+                            let new_k_best = if fv < ws.f_vals[k_best] {
+                                far_idx
+                            } else {
+                                k_best
+                            };
+                            let _ = replace_point_and_update_model_from_alt(
+                                &mut ws, far_idx, fv, k_best, new_k_best, rho,
+                            );
+                            k_best = new_k_best;
+                        }
+                    }
+                } else if rho <= rho_end {
+                    termination = TerminationReason::Converged;
+                    break;
+                } else {
+                    rho = next_rho(rho, rho_end);
+                    delta = (0.5 * delta).max(rho);
+                    consec_reject = 0;
+                }
+
+                iterations += 1;
+                continue;
+            }
+
+            for j in 0..n {
+                u_raw[j] = (ws.x_opt[j] + ws.s_step[j]).clamp(0.0, 1.0);
+            }
+
+            space.snap_unit_into(&u_raw, &mut ws.x_trial, &mut x_phys)?;
+
+            // Rounding-aware escape: if continuous TRSBOX collapsed back onto the
+            // incumbent rounding cell, step the highest-descent discrete axis by ±1!
+            if has_discrete && dist_sq_slices(&ws.x_trial, &ws.x_opt) < 1e-16 {
+                let mut best_axis = None;
+                let mut best_target = 0.0_f64;
+                let mut best_gain = 0.0_f64;
+
+                for (j, var) in space.variables().iter().enumerate() {
+                    if var.is_continuous() {
+                        continue;
+                    }
+
+                    for dir in [-1_i64, 1_i64] {
+                        let cand_u = var.step_discrete(ws.x_opt[j], dir);
+
+                        if (cand_u - ws.x_opt[j]).abs() <= 1e-12 {
+                            continue;
+                        }
+
+                        let gain = -ws.g_model[j] * (cand_u - ws.x_opt[j]);
+
+                        if best_axis.is_none() || gain > best_gain {
+                            best_gain = gain;
+                            best_axis = Some(j);
+                            best_target = cand_u;
+                        }
+                    }
+                }
+
+                if let Some(j) = best_axis {
+                    ws.x_trial.copy_from_slice(&ws.x_opt);
+                    ws.x_trial[j] = best_target;
+                    space.decode_into(&ws.x_trial, &mut x_phys)?;
+                }
+            }
+
+            let f_trial = problem.eval(&x_phys).unwrap_or(f64::INFINITY);
+            evaluations += 1;
+
+            if f_trial < best_val {
+                best_val = f_trial;
+                best_u.copy_from_slice(&ws.x_trial);
+                best_phys.copy_from_slice(&x_phys);
+            }
+
+            let act_red = f_opt - f_trial;
+            let ratio = if pred_red > 1e-30 {
+                act_red / pred_red
+            } else if act_red > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+
+            if ratio <= 0.1 {
+                delta = (0.5 * s_norm).max(rho);
+            } else if ratio <= 0.7 {
+                delta = (0.5 * delta).max(s_norm).max(rho);
+            } else {
+                delta = (2.0 * s_norm).max(delta).max(rho);
+            }
+
+            let replace_idx = select_poise_weighted_replacement(&mut ws, k_best, delta);
+            let old_dist2 = dist_sq_to_point(&ws, replace_idx, &ws.x_opt);
+            let trial_dist2 = dist_sq_slices(&ws.x_trial, &ws.x_opt);
+
+            let should_insert = f_trial < f_opt || trial_dist2 < old_dist2 || ratio >= 0.1;
+
+            let mut fit_ok = true;
+
+            if should_insert {
+                let new_k_best = if f_trial < f_opt {
+                    consec_reject = 0;
+                    replace_idx
+                } else {
+                    consec_reject += 1;
+                    k_best
+                };
+
+                ws.alt_best.copy_from_slice(&ws.x_trial);
+                fit_ok = replace_point_and_update_model_from_alt(
+                    &mut ws,
+                    replace_idx,
+                    f_trial,
+                    k_best,
+                    new_k_best,
+                    rho,
+                );
+                k_best = new_k_best;
+            } else {
+                consec_reject += 1;
+            }
+
+            if !fit_ok || consec_reject > n {
+                if let Some(far_idx) = farthest_point_index(&ws, k_best, 2.0 * rho) {
+                    if evaluations < self.options.max_evaluations {
+                        let refresh_rad = (0.5 * delta).max(rho);
+                        altmov_geometry_refresh(&mut ws, k_best, far_idx, refresh_rad, bounds);
+
+                        u_raw.copy_from_slice(&ws.alt_best);
+
+                        if space
+                            .snap_unit_into(&u_raw, &mut ws.alt_best, &mut x_phys)
+                            .is_ok()
+                            && let Ok(fv) = problem.eval(&x_phys)
+                        {
+                            evaluations += 1;
+
+                            if fv < best_val {
+                                best_val = fv;
+                                best_u.copy_from_slice(&ws.alt_best);
+                                best_phys.copy_from_slice(&x_phys);
+                            }
+
+                            let new_k_best = if fv < ws.f_vals[k_best] {
+                                far_idx
+                            } else {
+                                k_best
+                            };
+                            let _ = replace_point_and_update_model_from_alt(
+                                &mut ws, far_idx, fv, k_best, new_k_best, rho,
+                            );
+                            k_best = new_k_best;
+                        }
+                    }
+
+                    consec_reject = 0;
+                } else if rho <= rho_end {
+                    termination = TerminationReason::Converged;
+                    break;
+                } else {
+                    rho = next_rho(rho, rho_end);
+                    delta = rho;
+                    consec_reject = 0;
+                }
+            }
+
+            iterations += 1;
+        }
+
+        // Exact ±1 discrete neighborhood polish (plus continuous re-adaptation when
+        // any discrete coordinate improves) guaranteeing local discrete optimality!
+        if has_discrete && termination != TerminationReason::Cancelled {
+            let has_cont = space
+                .variables()
+                .iter()
+                .any(minimancer_core::VariableSpec::is_continuous);
+
+            for _ in 0..6_usize {
+                let mut improved_discrete = false;
+
+                for (j, var) in space.variables().iter().enumerate() {
+                    if var.is_continuous() {
+                        continue;
+                    }
+
+                    for dir in [-1_i64, 1_i64] {
+                        if evaluations >= self.options.max_evaluations || stop.is_cancelled() {
+                            break;
+                        }
+
+                        let stepped = var.step_discrete(best_u[j], dir);
+
+                        if (stepped - best_u[j]).abs() <= 1e-12 {
+                            continue;
+                        }
+
+                        u_raw.copy_from_slice(&best_u);
+                        u_raw[j] = stepped;
+                        space.decode_into(&u_raw, &mut x_phys)?;
+
+                        let fv = problem.eval(&x_phys).unwrap_or(f64::INFINITY);
+                        evaluations += 1;
+
+                        if fv < best_val - 1e-12 * best_val.abs().max(1.0) {
+                            best_val = fv;
+                            best_u[j] = stepped;
+                            best_phys.copy_from_slice(&x_phys);
+                            improved_discrete = true;
+                        }
+                    }
+                }
+
+                if !improved_discrete {
+                    break;
+                }
+
+                // Re-adapt continuous coordinates around the newly improved discrete cell.
+                if has_cont {
+                    let mut c_step = rho.max(0.05);
+
+                    while c_step >= rho_end.max(1e-5)
+                        && evaluations < self.options.max_evaluations
+                        && !stop.is_cancelled()
+                    {
+                        let mut improved_cont = false;
+
+                        for (j, var) in space.variables().iter().enumerate() {
+                            if !var.is_continuous() {
+                                continue;
+                            }
+
+                            for sign in [-1.0_f64, 1.0_f64] {
+                                if evaluations >= self.options.max_evaluations {
+                                    break;
+                                }
+
+                                let cand = (best_u[j] + sign * c_step).clamp(0.0, 1.0);
+
+                                if (cand - best_u[j]).abs() <= 1e-12 {
+                                    continue;
+                                }
+
+                                u_raw.copy_from_slice(&best_u);
+                                u_raw[j] = cand;
+                                space.decode_into(&u_raw, &mut x_phys)?;
+
+                                let fv = problem.eval(&x_phys).unwrap_or(f64::INFINITY);
+                                evaluations += 1;
+
+                                if fv < best_val - 1e-12 * best_val.abs().max(1.0) {
+                                    best_val = fv;
+                                    best_u[j] = cand;
+                                    best_phys.copy_from_slice(&x_phys);
+                                    improved_cont = true;
+                                }
+                            }
+                        }
+
+                        if !improved_cont {
+                            c_step *= 0.25;
+                        }
+                    }
+                }
+            }
+        }
+
+        let g_norm = ws.g_model.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+
+        Ok(OptimizationResult {
+            x: best_phys,
+            value: best_val,
             grad_norm: g_norm,
             constraint_violation: 0.0,
             evaluations,

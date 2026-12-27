@@ -4,7 +4,7 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
@@ -21,10 +21,10 @@ items_after_statements = "warn"
 needless_bool = "warn"
 
 [workspace.dependencies]
-minimancer-core = { path = "crates/minimancer-core", version = "0.1.0", default-features = false }
-minimancer-local = { path = "crates/minimancer-local", version = "0.1.0", default-features = false }
-minimancer-global = { path = "crates/minimancer-global", version = "0.1.0", default-features = false }
-minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.1.0", default-features = false }
+minimancer-core = { path = "crates/minimancer-core", version = "0.2.0", default-features = false }
+minimancer-local = { path = "crates/minimancer-local", version = "0.2.0", default-features = false }
+minimancer-global = { path = "crates/minimancer-global", version = "0.2.0", default-features = false }
+minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.2.0", default-features = false }
 broomstick-complex = { version = "0.5.0", default-features = false }
 broomstick-core = { version = "0.5.0", default-features = false }
 broomstick-differentiation = { version = "0.5.0", default-features = false }
@@ -37,6 +37,7 @@ cauldrun-core = { version = "0.3.0", default-features = false }
 cauldrun-scheduler = "0.3.0"
 gemmstone-core = { version = "0.5.0", default-features = false }
 gemmstone-dense = { version = "0.5.0", default-features = false }
+gemmstone-lowrank = { version = "0.5.0", default-features = false }
 gemmstone-matrix = { version = "0.5.0", default-features = false }
 gemmstone-sparse = { version = "0.5.0", default-features = false }
 serde = { version = "1", default-features = false }

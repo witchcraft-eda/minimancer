@@ -8,13 +8,14 @@ use std::time::Instant;
 
 use minimancer::{
     ActiveHighSigmaEstimator, AskTellSolver, BackfitOptions, BackfitSampler, BayesianBackfitter,
-    Bounds, CertifiedGlobalMinimizer, CertifiedGlobalOptions, ConstrainedProblem, CounterRng,
-    DeOptions, DeStrategy, DesignSpace, DifferentialEvolution, EvalBudget, FnRobustObjective,
-    GpKernel, HighSigmaMethod, HighSigmaOptions, InteriorPointOptions, InteriorPointSolver,
-    Interval, LbfgsB, LbfgsBOptions, LmOptions, LmSolver, LogPosterior, MassMatrixAdaptation,
-    MultiTaylorModel, NoStop, NystromGp, NystromGpOptions, NystromSketchKind, NystromSolveMode,
-    Objective, Result, RobustMinimaxOptions, RobustMinimaxSolver, SparseConstrainedProblem,
-    SparseEntry, TrialEvaluation, run_ask_tell_sync,
+    Bobyqa, BobyqaOptions, Bounds, CertifiedGlobalMinimizer, CertifiedGlobalOptions,
+    ConstrainedProblem, CounterRng, DeOptions, DeStrategy, DesignSpace, DifferentialEvolution,
+    ESeries, EvalBudget, FnObjective, FnRobustObjective, GpKernel, HighSigmaMethod,
+    HighSigmaOptions, InteriorPointOptions, InteriorPointSolver, Interval, LbfgsB, LbfgsBOptions,
+    LmOptions, LmSolver, LogPosterior, MassMatrixAdaptation, MultiTaylorModel, NoStop, NystromGp,
+    NystromGpOptions, NystromSketchKind, NystromSolveMode, Objective, Result, RobustMinimaxOptions,
+    RobustMinimaxSolver, SparseConstrainedProblem, SparseEntry, TrialEvaluation, VariableSpec,
+    run_ask_tell_sync,
 };
 
 struct Rosenbrock20;
@@ -497,10 +498,85 @@ fn main() {
     .unwrap();
     let nys_10k_ms = t7.elapsed().as_secs_f64() * 1e3;
 
+    // 10. Randomized Nyström PCG via published `gemmstone-lowrank 0.5.0::NystromPcg` (N = 500, d = 4)
+    let pt_refs_500 = &pt_refs_10k[..500];
+    let vals_500 = &vals_10k[..500];
+    let t8 = Instant::now();
+    let nys_pcg = NystromGp::fit(
+        pt_refs_500,
+        vals_500,
+        GpKernel::Matern52 {
+            length_scale: 0.6,
+            variance: 1.0,
+        },
+        1e-3,
+        NystromGpOptions {
+            initial_rank: 32,
+            max_rank: 128,
+            rank_tol: 1.0,
+            adaptive_rank_doubling: true,
+            sketch_kind: NystromSketchKind::Randomized,
+            solve_mode: NystromSolveMode::Pcg,
+            pcg_tol: 1e-7,
+            pcg_max_iters: 80,
+            seed: 42,
+        },
+    )
+    .unwrap();
+    let nys_pcg_ms = t8.elapsed().as_secs_f64() * 1e3;
+    let nys_pcg_rep = nys_pcg.fit_report();
+
+    // 11. Rounding-aware mixed-integer / E96 EDA sizing via Bobyqa::solve_in_space
+    let eda_space = DesignSpace::new(vec![
+        VariableSpec::log_scale(1.0e-6, 1.0e-3).with_name("i_bias"),
+        VariableSpec::grid(0.5e-6, 10.0e-6, 50.0e-9).with_name("w_in"),
+        VariableSpec::fingers(1, 16).with_name("nf"),
+        VariableSpec::finfet_nfin(2, 24).with_name("nfin"),
+        VariableSpec::e_series(ESeries::E96, 1.0e3, 100.0e3)
+            .unwrap()
+            .with_name("r_load"),
+    ])
+    .unwrap();
+    let eda_target = [25.0e-6, 4.25e-6, 8.0, 11.0, 14.7e3];
+    let eda_target_u = eda_space.encode(&eda_target).unwrap();
+    let eda_prob = FnObjective::new(5, |x: &[f64]| {
+        let u = eda_space.encode(x).unwrap();
+        let d0 = u[0] - eda_target_u[0];
+        let d1 = u[1] - eda_target_u[1];
+        let d2 = u[2] - eda_target_u[2];
+        let d3 = u[3] - eda_target_u[3];
+        let d4 = u[4] - eda_target_u[4];
+        Ok(4.0 * d0 * d0
+            + 3.0 * d1 * d1
+            + 5.0 * d2 * d2
+            + 4.5 * d3 * d3
+            + 3.5 * d4 * d4
+            + 1.2 * d0 * d2
+            - 0.8 * d1 * d4
+            + 0.6 * d2 * d3)
+    });
+    let eda_bobyqa = Bobyqa::new(BobyqaOptions {
+        rho_beg: 0.25,
+        rho_end: 1e-5,
+        max_evaluations: 400,
+        ..BobyqaOptions::default()
+    });
+    let t9 = Instant::now();
+    let r_eda = eda_bobyqa
+        .solve_in_space(
+            &eda_space,
+            &eda_prob,
+            &[180.0e-6, 1.2e-6, 2.0, 4.0, 3.01e3],
+            &NoStop,
+        )
+        .unwrap();
+    let eda_ms = t9.elapsed().as_secs_f64() * 1e3;
+
     let _ = Hs71;
 
     println!(
-        "{{\n  \"crate\": \"minimancer\",\n  \"version\": \"0.1.0\",\n  \"cpu_arch\": \"{}\",\n  \"os\": \"{}\",\n  \"workloads\": {{\n    \"lbfgsb_rosenbrock_20d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"iters\": {} }},\n    \"shade_sphere_10d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"evals\": {} }},\n    \"sparse_ipopt_5000v\": {{ \"wall_ms\": {:.3}, \"kkt\": {:.3e}, \"iters\": {} }},\n    \"ak_ss_5sigma_multimodal\": {{ \"wall_ms\": {:.3}, \"pf\": {:.3e}, \"sigma\": {:.3}, \"exact_evals\": {} }},\n    \"certified_six_hump_camel\": {{ \"wall_ms\": {:.3}, \"enclosure_width\": {:.3e}, \"boxes\": {} }},\n    \"robust_minimax_interior_3d\": {{ \"wall_ms\": {:.3}, \"worst_value\": {:.3}, \"interior_gap\": {:.3}, \"cpk\": {:.2} }},\n    \"nuts_backfit_4x500_3d\": {{ \"wall_ms\": {:.3}, \"max_split_rhat\": {:.4}, \"min_ess\": {:.0}, \"divergences\": {} }},\n    \"nystrom_gp_10000x4\": {{ \"wall_ms\": {:.3}, \"rank\": {} }}\n  }}\n}}",
+        "{{\n  \"crate\": \"minimancer\",\n  \"version\": \"{}\",\n  \"cpu_arch\": \"{}\",\n  \"os\": \"{}\",\n  \"workloads\": {{\n    \"lbfgsb_rosenbrock_20d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"iters\": {} }},\n    \"shade_sphere_10d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"evals\": {} }},\n    \"sparse_ipopt_5000v\": {{ \"wall_ms\": {:.3}, \"kkt\": {:.3e}, \"iters\": {} }},\n    \"ak_ss_5sigma_multimodal\": {{ \"wall_ms\": {:.3}, \"pf\": {:.3e}, \"sigma\": {:.3}, \"exact_evals\": {} }},\n    \"certified_six_hump_camel\": {{ \"wall_ms\": {:.3}, \"enclosure_width\": {:.3e}, \"boxes\": {} }},\n    \"robust_minimax_interior_3d\": {{ \"wall_ms\": {:.3}, \"worst_value\": {:.3}, \"interior_gap\": {:.3}, \"cpk\": {:.2} }},\n    \"nuts_backfit_4x500_3d\": {{ \"wall_ms\": {:.3}, \"max_split_rhat\": {:.4}, \"min_ess\": {:.0}, \"divergences\": {} }},\n    \"nystrom_gp_10000x4\": {{ \"wall_ms\": {:.3}, \"rank\": {} }},\n    \"nystrom_pcg_gemmstone_500x4\": {{ \"wall_ms\": {:.3}, \"rank\": {}, \"pcg_iters\": {}, \"rel_res\": {:.3e} }},\n    \"bobyqa_eda_mixed_e96_5d\": {{ \"wall_ms\": {:.3}, \"value\": {:.3e}, \"evals\": {} }}\n  }}\n}}",
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH,
         std::env::consts::OS,
         lbfgs_ms,
@@ -529,5 +605,12 @@ fn main() {
         r_bf.total_divergences,
         nys_10k_ms,
         nys.rank(),
+        nys_pcg_ms,
+        nys_pcg.rank(),
+        nys_pcg_rep.pcg_iterations,
+        nys_pcg_rep.pcg_relative_residual,
+        eda_ms,
+        r_eda.value,
+        r_eda.evaluations,
     );
 }

@@ -1,21 +1,24 @@
 //! Large-$N$ Randomized Nyström Preconditioned Conjugate Gradient Gaussian Process
-//! ([`NystromGp`]) scaling smoothly past $N = 5{,}000\text{–}10{,}000$ without
-//! $O(N^3)$ dense Cholesky blowup or $O(N^2)$ dense matrix storage.
+//! ([`NystromGp`]) bridged directly onto published `gemmstone-lowrank 0.5.0`'s
+//! [`gemmstone_lowrank::NystromPcg`] and [`gemmstone_lowrank::KernelLinOp`].
 //!
-//! Features:
-//! - **Incremental rank-doubling sketch retention** (Frangella–Tropp–Udell 2023):
-//!   doubles sketch rank $m_0 \to 2 m_0 \to \dots \to m_{\max}$ until the trailing
-//!   Nyström eigenvalue drops below `rank_tol * noise_variance`, retaining every
-//!   already-computed column of $(\Omega, Y = K \Omega)$ so zero matvecs are wasted.
-//! - **Fast $O(N m d + N m^2)$ inducing-landmark Nyström** option for millisecond
-//!   fits on $N \ge 10{,}000$ datasets.
-//! - **Fused `apply_trans` kernels**: row-major orthonormal eigenbasis $U \in \mathbb{R}^{N \times r}$
-//!   fuses $k_*^\top \alpha$ and $U^\top k_*$ in a single streaming pass over training sites
-//!   with zero $O(N)$ temporary vector allocations.
-//! - **Zero-allocation PCG workspace** ([`NystromPcgWorkspace`]) enforcing `alloc_count == 0`
-//!   across warm matrix-free Preconditioned Conjugate Gradient solves and posterior predictions.
-//! - Pure `#![no_std]` (`alloc`-backed) with `#![forbid(unsafe_code)]`, plus optional
-//!   deterministic `cauldrun-scheduler` parallel kernel matvecs under `feature = "parallel"`.
+//! Scales smoothly past $N = 5{,}000\text{–}10{,}000$ without $O(N^3)$ dense Cholesky
+//! blowup or $O(N^2)$ matrix materialization:
+//! - **Randomized Nyström PCG (`NystromSketchKind::Randomized`):** delegates directly
+//!   to `gemmstone-lowrank 0.5.0`'s Frangella–Tropp–Udell Algorithm 3 adaptive
+//!   incremental rank-doubling sketch (reusing prior `K Ω` columns), BLAS-3 tile-batched
+//!   `KernelLinOp` sketching, CholeskyQR2 + automatic Householder QR fallback,
+//!   Kahan–Parlett re-orthogonalized direct projection, and zero-allocation
+//!   `solve_op_with_scratch` PCG over `gemmstone_core::Executor` (including direct
+//!   `cauldrun-scheduler` parallel executor bridging under `feature = "parallel"`).
+//! - **Fast $O(N m d + N m^2)$ inducing-landmark Nyström (`NystromSketchKind::InducingLandmarks`):**
+//!   deterministic farthest-point landmark sketching for millisecond Woodbury fits
+//!   or preconditioned matrix-free `KernelLinOp` PCG at $N \ge 10{,}000$.
+//! - **Fused `apply_trans` single-pass prediction:** row-major orthonormal eigenbasis
+//!   $U \in \mathbb{R}^{N \times r}$ fuses $\hat{y}(x_*) = \bar{y} + k_*^\top \alpha$
+//!   and $U^\top k_*$ in one streaming pass over training sites with zero $O(N)$ scratch.
+//! - Pure `#![no_std]` (`alloc`-backed) with `#![forbid(unsafe_code)]` and verified
+//!   `alloc_count == 0` across warm PCG solves and predictions.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -24,6 +27,10 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use broomstick_interpolation::{GpKernel, GpPrediction};
+use gemmstone_core::{
+    Accum, Executor, LANE_ALIGN, LinOp, MemBuffer, MemStack, StackReq, VectorView, VectorViewMut,
+};
+use gemmstone_lowrank::{KernelLinOp, NystromPcg, NystromPcgOptions};
 use minimancer_core::{CounterRng, Error, Result};
 
 use crate::cholesky_inc::IncrementalCholesky;
@@ -33,23 +40,24 @@ use crate::surrogate::{KernelFamily, eval_kernel_fast, eval_kernel_from_r2, prec
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NystromSketchKind {
-    /// Randomized Gaussian sketch $Y = K \Omega$ with incremental rank-doubling
-    /// sketch retention (exact spectral capture without landmark bias).
+    /// Randomized Gaussian sketch $Y = K \Omega$ via `gemmstone-lowrank`'s
+    /// [`NystromPcg`] with Frangella–Tropp–Udell Algorithm 3 incremental rank doubling.
     Randomized,
     /// Fast $O(N m d + N m^2)$ landmark Nyström selecting $m$ spread training sites
-    /// via deterministic farthest-point / stratified seeding.
+    /// via deterministic farthest-point seeding.
     InducingLandmarks,
 }
 
-/// Linear-system solve mode for computing dual weights $\boldsymbol{\alpha} = (K + \sigma_n^2 I)^{-1}(\mathbf{y} - \bar{y})$.
+/// Linear-system solve mode for computing dual weights
+/// $\boldsymbol{\alpha} = (K + \sigma_n^2 I)^{-1}(\mathbf{y} - \bar{y})$.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NystromSolveMode {
-    /// Exact matrix-free Preconditioned Conjugate Gradient on $(K + \sigma_n^2 I)\boldsymbol{\alpha} = \mathbf{y} - \bar{y}$
-    /// accelerated by the Frangella–Tropp–Udell shifted Nyström Woodbury preconditioner.
+    /// Exact matrix-free Preconditioned Conjugate Gradient on
+    /// $(K + \sigma_n^2 I)\boldsymbol{\alpha} = \mathbf{y} - \bar{y}$ accelerated by
+    /// the Frangella–Tropp–Udell shifted Nyström preconditioner.
     Pcg,
-    /// Direct $O(N r)$ Nyström-Woodbury solve $(\hat{K} + \sigma_n^2 I)^{-1}(\mathbf{y} - \bar{y})$
-    /// requiring zero $O(N^2)$ kernel matrix-vector products.
+    /// Direct $O(N r)$ projected Nyström solve requiring zero $O(N^2)$ kernel matvecs.
     Woodbury,
 }
 
@@ -133,27 +141,49 @@ pub struct NystromFitReport {
 }
 
 /// Reusable zero-allocation scratch workspace for warm [`NystromGp`] PCG solves
-/// and fused `apply_trans` posterior predictions!
-#[derive(Clone, Debug, Default)]
+/// (backed by `gemmstone-core`'s [`MemBuffer`] / [`MemStack`]) and fused
+/// `apply_trans` posterior predictions!
 pub struct NystromPcgWorkspace {
     r: Vec<f64>,
     z: Vec<f64>,
     p: Vec<f64>,
     ap: Vec<f64>,
     u_proj: Vec<f64>,
+    gemmstone_scratch: MemBuffer,
+}
+
+impl core::fmt::Debug for NystromPcgWorkspace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NystromPcgWorkspace")
+            .field("vec_cap", &self.r.len())
+            .field("rank_cap", &self.u_proj.len())
+            .finish()
+    }
+}
+
+impl Default for NystromPcgWorkspace {
+    fn default() -> Self {
+        Self::with_capacity(0, 1)
+    }
 }
 
 impl NystromPcgWorkspace {
     /// Pre-allocate scratch for up to `max_points` training sites and up to
-    /// `max_rank` retained Nyström basis columns.
+    /// `max_rank` retained Nyström basis columns, including aligned `gemmstone`
+    /// `MemStack` storage so warm `NystromPcg::solve_op_with_scratch` calls
+    /// execute with **zero heap allocations**.
     #[must_use]
     pub fn with_capacity(max_points: usize, max_rank: usize) -> Self {
+        let r_cap = max_rank.max(1);
+        let req = gemmstone_pcg_scratch_req(max_points, r_cap);
+
         Self {
             r: vec![0.0_f64; max_points],
             z: vec![0.0_f64; max_points],
             p: vec![0.0_f64; max_points],
             ap: vec![0.0_f64; max_points],
-            u_proj: vec![0.0_f64; max_rank.max(1)],
+            u_proj: vec![0.0_f64; r_cap],
+            gemmstone_scratch: MemBuffer::new(req),
         }
     }
 
@@ -179,10 +209,37 @@ impl NystromPcgWorkspace {
         if self.u_proj.len() < r_need {
             self.u_proj.resize(r_need, 0.0);
         }
+
+        let req = gemmstone_pcg_scratch_req(n, r_need);
+
+        if self.gemmstone_scratch.len() < req.size_bytes() {
+            self.gemmstone_scratch = MemBuffer::new(req);
+        }
     }
 }
 
-/// Large-$N$ Randomized Nyström Preconditioned CG Gaussian Process surrogate.
+/// Exact aligned `StackReq` upper-bounding `gemmstone_lowrank::NystromPcg::solve_scratch_req`
+/// (4 CG vectors of length `n` + 2 preconditioner projection vectors of length `rank`).
+#[inline]
+fn gemmstone_pcg_scratch_req(n: usize, rank: usize) -> StackReq {
+    if n == 0 {
+        return StackReq::EMPTY;
+    }
+
+    let v_req = StackReq::new_aligned::<f64>(n, LANE_ALIGN);
+    let r_req = StackReq::new_aligned::<f64>(rank.max(1), LANE_ALIGN);
+
+    v_req
+        .and(v_req)
+        .and(v_req)
+        .and(v_req)
+        .and(v_req)
+        .and(r_req)
+        .and(r_req)
+}
+
+/// Large-$N$ Randomized Nyström Preconditioned CG Gaussian Process surrogate
+/// bridged onto `gemmstone-lowrank 0.5.0`'s [`NystromPcg`].
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NystromGp {
@@ -208,15 +265,21 @@ pub struct NystromGp {
     prec_diag_delta: Vec<f64>,
     /// Precomputed variance denominator `1.0 / (eigvals[j] + noise)`.
     inv_eig_plus_noise: Vec<f64>,
-    /// Precomputed tail inverse scaling `1.0 / (min_eig + noise)` for Frangella–Tropp–Udell PCG.
+    /// Precomputed tail inverse scaling `1.0 / (min_eig + noise)`.
     inv_tail_scale: f64,
     /// Fit diagnostics.
     report: NystromFitReport,
+    /// Retained `gemmstone-lowrank 0.5.0` [`NystromPcg`] engine when constructed via
+    /// [`NystromSketchKind::Randomized`] (skipped on `serde` round-trip, seamlessly falling back
+    /// to identical row-major FTU projection when deserialized).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    gemmstone_pcg: Option<NystromPcg<f64>>,
 }
 
 impl NystromGp {
-    /// Fit a [`NystromGp`] sequentially (`#![no_std]` compatible) using randomized
-    /// rank-doubling sketching or inducing landmarks plus PCG or Woodbury solve.
+    /// Fit a [`NystromGp`] sequentially (`#![no_std]` compatible) using
+    /// `gemmstone-lowrank 0.5.0`'s [`NystromPcg`] (for [`NystromSketchKind::Randomized`])
+    /// or deterministic farthest-point inducing landmarks.
     ///
     /// # Errors
     ///
@@ -228,12 +291,19 @@ impl NystromGp {
         noise_variance: f64,
         options: NystromGpOptions,
     ) -> Result<Self> {
-        Self::fit_impl(points, values, kernel, noise_variance, options, None)
+        fit_core(
+            points,
+            values,
+            kernel,
+            noise_variance,
+            options,
+            Executor::Seq,
+        )
     }
 
     /// Fit a [`NystromGp`] in parallel across `cauldrun_scheduler::WorkScheduler`,
-    /// parallelizing blocked kernel sketch products and matrix-free PCG matvecs
-    /// deterministically across threads!
+    /// forwarding `cauldrun`'s [`Executor`] straight into `gemmstone-lowrank 0.5.0`'s
+    /// BLAS-3 tile-batched [`KernelLinOp`] & [`NystromPcg`] kernels!
     ///
     /// # Errors
     ///
@@ -248,41 +318,20 @@ impl NystromGp {
         scheduler: &cauldrun_scheduler::WorkScheduler,
         priority: cauldrun_core::JobPriority,
     ) -> Result<Self> {
-        Self::fit_impl(
-            points,
-            values,
-            kernel,
-            noise_variance,
-            options,
-            Some((scheduler, priority)),
-        )
+        let exec = match priority {
+            cauldrun_core::JobPriority::Interactive => scheduler.fast_executor(),
+            cauldrun_core::JobPriority::Batch => scheduler.efficiency_executor(),
+        };
+
+        fit_core(points, values, kernel, noise_variance, options, exec)
     }
 
-    #[cfg(feature = "parallel")]
-    fn fit_impl(
-        points: &[&[f64]],
-        values: &[f64],
-        kernel: GpKernel,
-        noise_variance: f64,
-        options: NystromGpOptions,
-        par: Option<(
-            &cauldrun_scheduler::WorkScheduler,
-            cauldrun_core::JobPriority,
-        )>,
-    ) -> Result<Self> {
-        fit_core(points, values, kernel, noise_variance, options, par)
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    fn fit_impl(
-        points: &[&[f64]],
-        values: &[f64],
-        kernel: GpKernel,
-        noise_variance: f64,
-        options: NystromGpOptions,
-        _par: Option<()>,
-    ) -> Result<Self> {
-        fit_core(points, values, kernel, noise_variance, options, None)
+    /// Borrow the underlying published `gemmstone-lowrank 0.5.0` [`NystromPcg`]
+    /// solver when constructed via [`NystromSketchKind::Randomized`].
+    #[inline]
+    #[must_use]
+    pub const fn gemmstone_pcg(&self) -> Option<&NystromPcg<f64>> {
+        self.gemmstone_pcg.as_ref()
     }
 
     /// Number of training points $N$.
@@ -341,16 +390,16 @@ impl NystromGp {
         &self.alpha
     }
 
-    /// Borrow the retained descending Nyström eigenvalues $\hat{\lambda}_0 \ge \dots \ge \hat{\lambda}_{r-1} > 0$.
+    /// Borrow the retained descending Nyström eigenvalues
+    /// $\hat{\lambda}_0 \ge \dots \ge \hat{\lambda}_{r-1} > 0$.
     #[inline]
     #[must_use]
     pub fn eigenvalues(&self) -> &[f64] {
         &self.eigvals
     }
 
-    /// Apply the Frangella–Tropp–Udell Nyström Woodbury preconditioner
-    /// $\mathbf{z} = P^{-1} \mathbf{v}$ in $O(N r)$ with **zero heap allocations**
-    /// using fused `apply_trans` ($U^\top \mathbf{v}$) and $U$-reconstruction passes.
+    /// Apply the Frangella–Tropp–Udell Nyström preconditioner $\mathbf{z} = P^{-1} \mathbf{v}$
+    /// in $O(N r)$ with **zero heap allocations**.
     pub fn apply_preconditioner_into(
         &self,
         v: &[f64],
@@ -371,11 +420,12 @@ impl NystromGp {
 
     /// Solve $(K + \sigma_n^2 I)\mathbf{x} = \mathbf{rhs}$ via preconditioned
     /// Conjugate Gradient reusing `ws` with **zero warm-loop heap allocations**,
-    /// writing the solution into `x_out` and returning `(iterations, relative_residual)`.
+    /// delegating directly to `gemmstone-lowrank 0.5.0`'s
+    /// [`NystromPcg::solve_op_with_scratch`] when available!
     ///
     /// # Errors
     ///
-    /// Rejects slice length mismatches.
+    /// Rejects slice length mismatches or linear-algebra solve failures.
     pub fn solve_pcg_with_workspace(
         &self,
         rhs: &[f64],
@@ -393,16 +443,33 @@ impl NystromGp {
 
         ws.ensure_size(self.n, self.rank);
 
-        let kctx = KernelCtx {
-            n: self.n,
-            dim: self.dim,
-            family: self.family,
-            variance: self.variance,
-            inv_l2: &self.inv_l2,
-            noise_variance: self.noise_variance,
-            flat: &self.points,
-        };
-        let (iters, rel_res) = run_pcg(
+        let op = self.kernel_lin_op();
+
+        if let Some(ref pcg) = self.gemmstone_pcg {
+            let req = pcg.solve_scratch_req(&op, Executor::Seq);
+
+            if ws.gemmstone_scratch.len() >= req.size_bytes() {
+                let stack = MemStack::new(&mut ws.gemmstone_scratch);
+                let report = pcg
+                    .solve_op_with_scratch(
+                        &op,
+                        VectorView::from_slice(rhs),
+                        VectorViewMut::from_slice(x_out),
+                        Executor::Seq,
+                        stack,
+                    )
+                    .map_err(|_| Error::LinearAlgebra("gemmstone NystromPcg solve failed"))?;
+
+                if report.relative_residual <= tol || report.iterations >= max_iters {
+                    return Ok((report.iterations, report.relative_residual));
+                }
+            }
+        }
+
+        let mut empty_scratch = MemBuffer::new(StackReq::EMPTY);
+        let noise = self.noise_variance;
+
+        let (iters, rel_res) = run_pcg_fallback(
             self.n,
             self.rank,
             &self.basis_u,
@@ -413,15 +480,15 @@ impl NystromGp {
             tol,
             max_iters,
             ws,
-            |p, out| apply_kernel_vec_serial(&kctx, p, out),
+            |p, out| apply_reg_kernel_op(&op, noise, p, out, Executor::Seq, &mut empty_scratch),
         );
 
         Ok((iters, rel_res))
     }
 
-    /// Predict posterior mean & conservative PSD Nyström variance at `x` using
-    /// a **single fused streaming pass** over all $N$ sites (`mean += k_i * alpha_i`
-    /// and fused `apply_trans` `u_proj += k_i * U[i, :]`) with **zero heap allocations**!
+    /// Predict posterior mean & Nyström variance at `x` using a **single fused
+    /// streaming pass** over all $N$ sites (`mean += k_i * alpha_i` and fused
+    /// `apply_trans` `u_proj += k_i * U[i, :]`) with **zero heap allocations**!
     ///
     /// # Errors
     ///
@@ -490,15 +557,45 @@ impl NystromGp {
         let mut ws = NystromPcgWorkspace::with_capacity(0, self.rank);
         self.predict_with_workspace(x, &mut ws)
     }
+
+    fn kernel_lin_op(&self) -> KernelLinOp<f64, impl Fn(usize, usize) -> f64 + Sync + '_> {
+        let dim = self.dim;
+        let family = self.family;
+        let variance = self.variance;
+        let inv_l2 = &self.inv_l2;
+        let flat = &self.points;
+
+        KernelLinOp::new(self.n, move |i, j| {
+            if i == j {
+                variance
+            } else {
+                eval_kernel_pair(flat, dim, family, variance, inv_l2, i, j)
+            }
+        })
+    }
 }
 
-#[cfg(feature = "parallel")]
-type ParContext<'a> = Option<(
-    &'a cauldrun_scheduler::WorkScheduler,
-    cauldrun_core::JobPriority,
-)>;
-#[cfg(not(feature = "parallel"))]
-type ParContext<'a> = Option<()>;
+#[inline]
+fn eval_kernel_pair(
+    flat: &[f64],
+    dim: usize,
+    family: KernelFamily,
+    variance: f64,
+    inv_l2: &[f64],
+    i: usize,
+    j: usize,
+) -> f64 {
+    let pi = &flat[i * dim..(i + 1) * dim];
+    let pj = &flat[j * dim..(j + 1) * dim];
+    let mut r2 = 0.0_f64;
+
+    for axis in 0..dim {
+        let diff = pi[axis] - pj[axis];
+        r2 += diff * diff * inv_l2[axis];
+    }
+
+    eval_kernel_from_r2(family, variance, r2)
+}
 
 fn fit_core(
     points: &[&[f64]],
@@ -506,7 +603,7 @@ fn fit_core(
     kernel: GpKernel,
     noise_variance: f64,
     options: NystromGpOptions,
-    par: ParContext<'_>,
+    exec: Executor<'_>,
 ) -> Result<NystromGp> {
     options.validate()?;
 
@@ -554,83 +651,140 @@ fn fit_core(
     let family = KernelFamily::from_kernel(&kernel);
     let variance = kernel.variance();
     let inv_l2 = precompute_inv_l2(&kernel, dim);
-    let kctx = KernelCtx {
-        n,
-        dim,
-        family,
-        variance,
-        inv_l2: &inv_l2,
-        noise_variance,
-        flat: &flat,
-    };
 
     let max_m = options.max_rank.min(n).max(1);
-    let mut cur_m = options.initial_rank.min(max_m).max(1);
-    let mut rank_doublings = 0_usize;
+    let init_m = options.initial_rank.min(max_m).max(1);
 
-    let (basis_u, eigvals, final_m) = match options.sketch_kind {
+    match options.sketch_kind {
         NystromSketchKind::Randomized => {
-            // Incremental rank-doubling randomized sketch retaining all previous (Omega, Y) columns!
-            let mut rng = CounterRng::new(options.seed);
-            let mut omega_cols: Vec<Vec<f64>> = Vec::with_capacity(max_m);
-            let mut y_cols: Vec<Vec<f64>> = Vec::with_capacity(max_m);
-
-            loop {
-                let add_cols = cur_m.saturating_sub(omega_cols.len());
-
-                if add_cols > 0 {
-                    let mut delta_omega = vec![0.0_f64; n * add_cols];
-
-                    for slot in &mut delta_omega {
-                        *slot = rng.next_normal();
-                    }
-
-                    // Normalize each sketch column to O(1) variance.
-                    let inv_sqrt_n = 1.0 / (n as f64).sqrt();
-
-                    for slot in &mut delta_omega {
-                        *slot *= inv_sqrt_n;
-                    }
-
-                    let delta_y = apply_kernel_block(&kctx, &delta_omega, add_cols, par);
-
-                    // Retain columns cleanly for future rank doublings (zero wasted matvecs!).
-                    for c in 0..add_cols {
-                        let mut om_col = Vec::with_capacity(n);
-                        let mut y_col = Vec::with_capacity(n);
-
-                        for i in 0..n {
-                            om_col.push(delta_omega[i * add_cols + c]);
-                            y_col.push(delta_y[i * add_cols + c]);
-                        }
-
-                        omega_cols.push(om_col);
-                        y_cols.push(y_col);
-                    }
+            // Bridge directly onto published `gemmstone-lowrank 0.5.0::NystromPcg` + `KernelLinOp`!
+            let op = KernelLinOp::new(n, |i, j| {
+                if i == j {
+                    variance
+                } else {
+                    eval_kernel_pair(&flat, dim, family, variance, &inv_l2, i, j)
                 }
+            });
 
-                let (u_mat, eigs) =
-                    build_nystrom_from_sketch(n, &omega_cols, &y_cols, noise_variance)?;
-                let built_m = omega_cols.len();
-                let trailing_eig = eigs.last().copied().unwrap_or(0.0);
+            let oversampling = if init_m + 10 <= n { 10 } else { 0 };
+            let pcg_opts = NystromPcgOptions::new(init_m)
+                .with_oversampling(oversampling)
+                .with_adaptive_rank_doubling(options.adaptive_rank_doubling)
+                .with_max_sketch_rank(max_m)
+                .with_max_tail_ratio(options.rank_tol)
+                .with_rtol(options.pcg_tol)
+                .with_max_iterations(options.pcg_max_iters)
+                .with_seed(options.seed);
 
-                if !options.adaptive_rank_doubling
-                    || built_m >= max_m
-                    || trailing_eig <= options.rank_tol * noise_variance
-                {
-                    break (u_mat, eigs, built_m);
+            let pcg = NystromPcg::<f64>::fit_op(&op, noise_variance, pcg_opts, exec)
+                .map_err(|_| Error::LinearAlgebra("gemmstone NystromPcg::fit_op failed"))?;
+
+            let eigvals = pcg.eigenvalues().to_vec();
+            let rank = eigvals.len();
+            let u_view = pcg.eigenvectors();
+
+            // Pack row-major U (n x rank) for single-pass L1-contiguous fused `apply_trans` prediction.
+            let mut basis_u = vec![0.0_f64; n * rank];
+
+            for i in 0..n {
+                for j in 0..rank {
+                    basis_u[i * rank + j] = u_view[(i, j)];
                 }
-
-                cur_m = (built_m * 2).min(max_m);
-                rank_doublings += 1;
             }
+
+            let sketch_rank = pcg.sketch_rank();
+            let rank_doublings = count_rank_doublings(init_m, sketch_rank);
+            let max_eig = eigvals.first().copied().unwrap_or(0.0);
+            let min_eig = eigvals.last().copied().unwrap_or(0.0);
+            let tail_shift = pcg.tail_eigenvalue() + noise_variance;
+            let inv_tail_scale = 1.0 / tail_shift.max(1e-30);
+
+            let mut prec_diag_delta = Vec::with_capacity(rank);
+            let mut inv_eig_plus_noise = Vec::with_capacity(rank);
+
+            for &lam in &eigvals {
+                let inv_l = 1.0 / (lam + noise_variance).max(1e-30);
+                inv_eig_plus_noise.push(inv_l);
+                prec_diag_delta.push(inv_l - inv_tail_scale);
+            }
+
+            let mut alpha = vec![0.0_f64; n];
+
+            let (pcg_iterations, pcg_relative_residual) = match options.solve_mode {
+                NystromSolveMode::Woodbury => {
+                    let mut u_proj = vec![0.0_f64; rank.max(1)];
+                    apply_nystrom_preconditioner_into(
+                        n,
+                        rank,
+                        &basis_u,
+                        &inv_eig_plus_noise,
+                        0.0,
+                        &centered_y,
+                        &mut alpha,
+                        &mut u_proj,
+                    );
+                    (0, 0.0)
+                }
+                NystromSolveMode::Pcg => {
+                    // Warm-start via gemmstone's Kahan-Parlett preconditioner, then solve via
+                    // `NystromPcg::solve_op_with_scratch`!
+                    let req = pcg.solve_scratch_req(&op, exec);
+                    let mut buf = MemBuffer::new(req);
+                    let stack = MemStack::new(&mut buf);
+
+                    let rep = pcg
+                        .solve_op_with_scratch(
+                            &op,
+                            VectorView::from_slice(&centered_y),
+                            VectorViewMut::from_slice(&mut alpha),
+                            exec,
+                            stack,
+                        )
+                        .map_err(|_| Error::LinearAlgebra("gemmstone NystromPcg solve failed"))?;
+
+                    (rep.iterations, rep.relative_residual)
+                }
+            };
+
+            let report = NystromFitReport {
+                sketch_rank,
+                effective_rank: rank,
+                rank_doublings,
+                max_eigenvalue: max_eig,
+                min_eigenvalue: min_eig,
+                pcg_iterations,
+                pcg_relative_residual,
+            };
+
+            Ok(NystromGp {
+                dim,
+                n,
+                kernel,
+                family,
+                variance,
+                inv_l2,
+                noise_variance,
+                prior_mean,
+                points: flat,
+                alpha,
+                rank,
+                basis_u,
+                eigvals,
+                prec_diag_delta,
+                inv_eig_plus_noise,
+                inv_tail_scale,
+                report,
+                gemmstone_pcg: Some(pcg),
+            })
         }
         NystromSketchKind::InducingLandmarks => {
-            // Fast O(N m d + N m^2) inducing-landmark Nyström with incremental rank doubling!
+            // Fast O(N m d + N m^2) landmark Nyström with incremental rank doubling.
             let landmark_order = select_farthest_landmarks(n, dim, &flat, max_m, options.seed);
             let mut k_nm_cols: Vec<Vec<f64>> = Vec::with_capacity(max_m);
+            let mut cur_m = init_m;
+            let mut rank_doublings = 0_usize;
 
-            loop {
+            let (basis_u, eigvals, final_m) = loop {
                 let start = k_nm_cols.len();
 
                 for &lm_idx in &landmark_order[start..cur_m] {
@@ -663,141 +817,138 @@ fn fit_core(
 
                 cur_m = (built_m * 2).min(max_m);
                 rank_doublings += 1;
+            };
+
+            let rank = eigvals.len();
+            let max_eig = eigvals.first().copied().unwrap_or(0.0);
+            let min_eig = eigvals.last().copied().unwrap_or(0.0);
+            let tail_shift = min_eig + noise_variance;
+            let inv_tail_scale = 1.0 / tail_shift.max(1e-30);
+
+            let mut prec_diag_delta = Vec::with_capacity(rank);
+            let mut inv_eig_plus_noise = Vec::with_capacity(rank);
+
+            for &lam in &eigvals {
+                let inv_l = 1.0 / (lam + noise_variance).max(1e-30);
+                inv_eig_plus_noise.push(inv_l);
+                prec_diag_delta.push(inv_l - inv_tail_scale);
             }
+
+            let mut alpha = vec![0.0_f64; n];
+
+            let (pcg_iterations, pcg_relative_residual) = match options.solve_mode {
+                NystromSolveMode::Woodbury => {
+                    let mut u_proj = vec![0.0_f64; rank.max(1)];
+                    apply_nystrom_preconditioner_into(
+                        n,
+                        rank,
+                        &basis_u,
+                        &inv_eig_plus_noise,
+                        0.0,
+                        &centered_y,
+                        &mut alpha,
+                        &mut u_proj,
+                    );
+                    (0, 0.0)
+                }
+                NystromSolveMode::Pcg => {
+                    let op = KernelLinOp::new(n, |i, j| {
+                        if i == j {
+                            variance
+                        } else {
+                            eval_kernel_pair(&flat, dim, family, variance, &inv_l2, i, j)
+                        }
+                    });
+                    let mut ws = NystromPcgWorkspace::with_capacity(n, rank);
+                    let mut empty_scratch = MemBuffer::new(StackReq::EMPTY);
+
+                    apply_nystrom_preconditioner_into(
+                        n,
+                        rank,
+                        &basis_u,
+                        &prec_diag_delta,
+                        inv_tail_scale,
+                        &centered_y,
+                        &mut alpha,
+                        &mut ws.u_proj,
+                    );
+
+                    run_pcg_fallback(
+                        n,
+                        rank,
+                        &basis_u,
+                        &prec_diag_delta,
+                        inv_tail_scale,
+                        &centered_y,
+                        &mut alpha,
+                        options.pcg_tol,
+                        options.pcg_max_iters,
+                        &mut ws,
+                        |p, out| {
+                            apply_reg_kernel_op(
+                                &op,
+                                noise_variance,
+                                p,
+                                out,
+                                exec,
+                                &mut empty_scratch,
+                            )
+                        },
+                    )
+                }
+            };
+
+            let report = NystromFitReport {
+                sketch_rank: final_m,
+                effective_rank: rank,
+                rank_doublings,
+                max_eigenvalue: max_eig,
+                min_eigenvalue: min_eig,
+                pcg_iterations,
+                pcg_relative_residual,
+            };
+
+            Ok(NystromGp {
+                dim,
+                n,
+                kernel,
+                family,
+                variance,
+                inv_l2,
+                noise_variance,
+                prior_mean,
+                points: flat,
+                alpha,
+                rank,
+                basis_u,
+                eigvals,
+                prec_diag_delta,
+                inv_eig_plus_noise,
+                inv_tail_scale,
+                report,
+                gemmstone_pcg: None,
+            })
         }
-    };
-
-    let rank = eigvals.len();
-    let max_eig = eigvals.first().copied().unwrap_or(0.0);
-    let min_eig = eigvals.last().copied().unwrap_or(0.0);
-    let tail_shift = min_eig + noise_variance;
-    let inv_tail_scale = 1.0 / tail_shift.max(1e-30);
-
-    let mut prec_diag_delta = Vec::with_capacity(rank);
-    let mut inv_eig_plus_noise = Vec::with_capacity(rank);
-
-    for &lam in &eigvals {
-        let inv_l = 1.0 / (lam + noise_variance).max(1e-30);
-        inv_eig_plus_noise.push(inv_l);
-        prec_diag_delta.push(inv_l - inv_tail_scale);
     }
-
-    let mut alpha = vec![0.0_f64; n];
-    let (pcg_iterations, pcg_relative_residual) = match options.solve_mode {
-        NystromSolveMode::Woodbury => {
-            // Projected Nyström solve: alpha = U * (Lambda + noise * I)^{-1} * (U^T y).
-            // Omits the unprojected orthogonal residual (y_perp / noise), which would otherwise
-            // amplify out-of-span kernel noise by 1 / noise when evaluated against exact k_*.
-            let mut u_proj = vec![0.0_f64; rank.max(1)];
-
-            apply_nystrom_preconditioner_into(
-                n,
-                rank,
-                &basis_u,
-                &inv_eig_plus_noise,
-                0.0,
-                &centered_y,
-                &mut alpha,
-                &mut u_proj,
-            );
-
-            (0, 0.0)
-        }
-        NystromSolveMode::Pcg => {
-            let mut ws = NystromPcgWorkspace::with_capacity(n, rank);
-
-            // Warm-start PCG with the O(N r) Woodbury solution!
-            apply_nystrom_preconditioner_into(
-                n,
-                rank,
-                &basis_u,
-                &prec_diag_delta,
-                inv_tail_scale,
-                &centered_y,
-                &mut alpha,
-                &mut ws.u_proj,
-            );
-
-            #[cfg(feature = "parallel")]
-            if let Some((sched, prio)) = par {
-                run_pcg(
-                    n,
-                    rank,
-                    &basis_u,
-                    &prec_diag_delta,
-                    inv_tail_scale,
-                    &centered_y,
-                    &mut alpha,
-                    options.pcg_tol,
-                    options.pcg_max_iters,
-                    &mut ws,
-                    |p, out| apply_kernel_vec_parallel(&kctx, p, out, sched, prio),
-                )
-            } else {
-                run_pcg(
-                    n,
-                    rank,
-                    &basis_u,
-                    &prec_diag_delta,
-                    inv_tail_scale,
-                    &centered_y,
-                    &mut alpha,
-                    options.pcg_tol,
-                    options.pcg_max_iters,
-                    &mut ws,
-                    |p, out| apply_kernel_vec_serial(&kctx, p, out),
-                )
-            }
-
-            #[cfg(not(feature = "parallel"))]
-            run_pcg(
-                n,
-                rank,
-                &basis_u,
-                &prec_diag_delta,
-                inv_tail_scale,
-                &centered_y,
-                &mut alpha,
-                options.pcg_tol,
-                options.pcg_max_iters,
-                &mut ws,
-                |p, out| apply_kernel_vec_serial(&kctx, p, out),
-            )
-        }
-    };
-
-    let report = NystromFitReport {
-        sketch_rank: final_m,
-        effective_rank: rank,
-        rank_doublings,
-        max_eigenvalue: max_eig,
-        min_eigenvalue: min_eig,
-        pcg_iterations,
-        pcg_relative_residual,
-    };
-
-    Ok(NystromGp {
-        dim,
-        n,
-        kernel,
-        family,
-        variance,
-        inv_l2,
-        noise_variance,
-        prior_mean,
-        points: flat,
-        alpha,
-        rank,
-        basis_u,
-        eigvals,
-        prec_diag_delta,
-        inv_eig_plus_noise,
-        inv_tail_scale,
-        report,
-    })
 }
 
-/// Fused 4-way unrolled AXPY `out[j] += a[j] * scale`.
+#[inline]
+fn count_rank_doublings(initial_rank: usize, final_rank: usize) -> usize {
+    if final_rank <= initial_rank || initial_rank == 0 {
+        return 0;
+    }
+
+    let mut cur = initial_rank;
+    let mut steps = 0_usize;
+
+    while cur < final_rank {
+        cur = cur.saturating_mul(2);
+        steps += 1;
+    }
+
+    steps
+}
+
 #[inline]
 fn axpy_unrolled4(out: &mut [f64], a: &[f64], scale: f64) {
     let (o4, o_rem) = out.as_chunks_mut::<4>();
@@ -815,7 +966,6 @@ fn axpy_unrolled4(out: &mut [f64], a: &[f64], scale: f64) {
     }
 }
 
-/// Fused 4-way unrolled dot product.
 #[inline]
 fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
     let (a4, a_rem) = a.as_chunks::<4>();
@@ -842,8 +992,6 @@ fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
     acc
 }
 
-/// Apply Nyström Woodbury preconditioner in $O(N r)$ with zero allocations:
-/// `z = U * diag(prec_diag_delta) * (U^T v) + inv_tail_scale * v`.
 #[allow(clippy::too_many_arguments)]
 fn apply_nystrom_preconditioner_into(
     n: usize,
@@ -866,194 +1014,49 @@ fn apply_nystrom_preconditioner_into(
     let u_proj = &mut u_proj_scratch[..rank];
     u_proj.fill(0.0);
 
-    // 1. Fused apply_trans: u_proj = U^T v (contiguous row-major U traversal!).
     for i in 0..n {
         let vi = v[i];
         let row = &basis_u[i * rank..(i + 1) * rank];
         axpy_unrolled4(u_proj, row, vi);
     }
 
-    // 2. Diagonal scaling in r-space.
     for j in 0..rank {
         u_proj[j] *= prec_diag_delta[j];
     }
 
-    // 3. Reconstruct z = inv_tail_scale * v + U * u_proj.
     for i in 0..n {
         let row = &basis_u[i * rank..(i + 1) * rank];
         z_out[i] = inv_tail_scale * v[i] + dot_unrolled4(row, u_proj);
     }
 }
 
-struct KernelCtx<'a> {
-    n: usize,
-    dim: usize,
-    family: KernelFamily,
-    variance: f64,
-    inv_l2: &'a [f64],
+fn apply_reg_kernel_op<F>(
+    op: &KernelLinOp<f64, F>,
     noise_variance: f64,
-    flat: &'a [f64],
-}
-
-/// Compute `Y = K * Omega` (`n * m`, row-major) without materializing `K`.
-fn apply_kernel_block(
-    ctx: &KernelCtx<'_>,
-    omega: &[f64],
-    m: usize,
-    par: ParContext<'_>,
-) -> Vec<f64> {
-    let n = ctx.n;
-    let dim = ctx.dim;
-
-    #[cfg(feature = "parallel")]
-    if let Some((sched, prio)) = par {
-        let tile = 64_usize;
-        let n_tiles = n.div_ceil(tile);
-        let tile_blocks = sched.par_map_indexed(n_tiles, prio, |t_idx, _| {
-            let i0 = t_idx * tile;
-            let i1 = (i0 + tile).min(n);
-            let mut local = vec![0.0_f64; (i1 - i0) * m];
-
-            for i in i0..i1 {
-                let pi = &ctx.flat[i * dim..(i + 1) * dim];
-                let out_i = &mut local[(i - i0) * m..(i - i0 + 1) * m];
-
-                for j in 0..n {
-                    let pj = &ctx.flat[j * dim..(j + 1) * dim];
-                    let k = if i == j {
-                        ctx.variance
-                    } else {
-                        eval_kernel_fast(ctx.family, ctx.variance, ctx.inv_l2, pi, pj)
-                    };
-                    let om_j = &omega[j * m..(j + 1) * m];
-                    axpy_unrolled4(out_i, om_j, k);
-                }
-            }
-
-            local
-        });
-
-        let mut y = Vec::with_capacity(n * m);
-
-        for blk in tile_blocks {
-            y.extend_from_slice(&blk);
-        }
-
-        return y;
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    let _ = par;
-
-    let mut y = vec![0.0_f64; n * m];
-
-    for i in 0..n {
-        let pi = &ctx.flat[i * dim..(i + 1) * dim];
-        let om_i = &omega[i * m..(i + 1) * m];
-        axpy_unrolled4(&mut y[i * m..(i + 1) * m], om_i, ctx.variance);
-
-        for j in (i + 1)..n {
-            let pj = &ctx.flat[j * dim..(j + 1) * dim];
-            let k = eval_kernel_fast(ctx.family, ctx.variance, ctx.inv_l2, pi, pj);
-            let (left, right) = y.split_at_mut(j * m);
-            let om_j = &omega[j * m..(j + 1) * m];
-            axpy_unrolled4(&mut left[i * m..(i + 1) * m], om_j, k);
-            axpy_unrolled4(&mut right[0..m], om_i, k);
-        }
-    }
-
-    y
-}
-
-/// Matrix-free symmetric kernel matvec `out = (K + noise * I) * p` (zero allocations).
-fn apply_kernel_vec_serial(ctx: &KernelCtx<'_>, p: &[f64], out: &mut [f64]) {
-    let n = ctx.n;
-    let dim = ctx.dim;
-    let diag = ctx.variance + ctx.noise_variance;
-
-    for i in 0..n {
-        out[i] = diag * p[i];
-    }
-
-    for i in 0..n {
-        let pi = &ctx.flat[i * dim..(i + 1) * dim];
-        let p_i = p[i];
-        let mut acc_i = 0.0_f64;
-
-        for j in (i + 1)..n {
-            let pj = &ctx.flat[j * dim..(j + 1) * dim];
-            let mut r2 = 0.0_f64;
-
-            for axis in 0..dim {
-                let diff = pi[axis] - pj[axis];
-                r2 += diff * diff * ctx.inv_l2[axis];
-            }
-
-            let k = eval_kernel_from_r2(ctx.family, ctx.variance, r2);
-            acc_i += k * p[j];
-            out[j] += k * p_i;
-        }
-
-        out[i] += acc_i;
-    }
-}
-
-#[cfg(feature = "parallel")]
-fn apply_kernel_vec_parallel(
-    ctx: &KernelCtx<'_>,
     p: &[f64],
     out: &mut [f64],
-    sched: &cauldrun_scheduler::WorkScheduler,
-    prio: cauldrun_core::JobPriority,
-) {
-    let n = ctx.n;
-    let dim = ctx.dim;
-    let diag = ctx.variance + ctx.noise_variance;
-    let tile = 64_usize;
-    let n_tiles = n.div_ceil(tile);
+    exec: Executor<'_>,
+    scratch: &mut MemBuffer,
+) where
+    F: Fn(usize, usize) -> f64 + Sync,
+{
+    let stack = MemStack::new(scratch);
+    let _ = op.apply(
+        VectorView::from_slice(p),
+        VectorViewMut::from_slice(out),
+        Accum::Replace,
+        1.0,
+        exec,
+        stack,
+    );
 
-    let blocks = sched.par_map_indexed(n_tiles, prio, |t_idx, _| {
-        let i0 = t_idx * tile;
-        let i1 = (i0 + tile).min(n);
-        let mut local = Vec::with_capacity(i1 - i0);
-
-        for i in i0..i1 {
-            let pi = &ctx.flat[i * dim..(i + 1) * dim];
-            let mut acc = diag * p[i];
-
-            for j in 0..n {
-                if i == j {
-                    continue;
-                }
-
-                let pj = &ctx.flat[j * dim..(j + 1) * dim];
-                let mut r2 = 0.0_f64;
-
-                for axis in 0..dim {
-                    let diff = pi[axis] - pj[axis];
-                    r2 += diff * diff * ctx.inv_l2[axis];
-                }
-
-                acc += eval_kernel_from_r2(ctx.family, ctx.variance, r2) * p[j];
-            }
-
-            local.push(acc);
-        }
-
-        local
-    });
-
-    let mut pos = 0_usize;
-
-    for blk in blocks {
-        let len = blk.len();
-        out[pos..pos + len].copy_from_slice(&blk);
-        pos += len;
+    for (o, &pi) in out.iter_mut().zip(p.iter()) {
+        *o += noise_variance * pi;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pcg<A>(
+fn run_pcg_fallback<A>(
     n: usize,
     rank: usize,
     basis_u: &[f64],
@@ -1149,55 +1152,6 @@ where
     (iters, rel_res)
 }
 
-/// Stabilized randomized Nyström factorization (Tropp et al. / Frangella et al. Alg. 2.1):
-/// given retained sketch columns `(omega_cols, y_cols)`, returns `(U_row_major, eigvals)`.
-fn build_nystrom_from_sketch(
-    n: usize,
-    omega_cols: &[Vec<f64>],
-    y_cols: &[Vec<f64>],
-    noise_variance: f64,
-) -> Result<(Vec<f64>, Vec<f64>)> {
-    let m = omega_cols.len();
-
-    // Compute Frobenius norm of Y for stabilizing shift nu = sqrt(n) * eps * ||Y||_F.
-    let mut y_frob_sq = 0.0_f64;
-
-    for col in y_cols {
-        y_frob_sq += dot_unrolled4(col, col);
-    }
-
-    let nu = (n as f64).sqrt() * f64::EPSILON * y_frob_sq.sqrt().max(1.0);
-
-    // Build shifted Y_nu (column-major) and small m x m symmetric Gram B = Omega^T Y_nu.
-    let mut y_nu: Vec<Vec<f64>> = Vec::with_capacity(m);
-
-    for c in 0..m {
-        let mut col = Vec::with_capacity(n);
-
-        for i in 0..n {
-            col.push(y_cols[c][i] + nu * omega_cols[c][i]);
-        }
-
-        y_nu.push(col);
-    }
-
-    let mut b_mat = vec![0.0_f64; m * m];
-
-    for i in 0..m {
-        for j in 0..=i {
-            let v = 0.5
-                * (dot_unrolled4(&omega_cols[i], &y_nu[j])
-                    + dot_unrolled4(&omega_cols[j], &y_nu[i]));
-            b_mat[i * m + j] = v;
-            b_mat[j * m + i] = v;
-        }
-    }
-
-    factor_z_into_eigenbasis(n, m, &y_nu, &b_mat, nu, noise_variance)
-}
-
-/// Inducing-landmark Nyström factorization from retained columns `K_{NM}`:
-/// builds orthonormal eigenbasis `(U_row_major, eigvals)` of $K_{NM} K_{MM}^{-1} K_{MN}$.
 fn build_nystrom_from_landmarks(
     n: usize,
     landmarks: &[usize],
@@ -1216,23 +1170,10 @@ fn build_nystrom_from_landmarks(
     }
 
     let nu = 1e-12 * k_mm[0].abs().max(1.0);
-    factor_z_into_eigenbasis(n, m, k_nm_cols, &k_mm, nu, noise_variance)
-}
-
-/// Common core: Cholesky-factor `B = C C^T`, solve `Z = Y_nu C^{-T}`, eigendecompose
-/// `Z^T Z = V Sigma^2 V^T` via cyclic Jacobi, and form row-major orthonormal `U = Z V Sigma^{-1}`.
-fn factor_z_into_eigenbasis(
-    n: usize,
-    m: usize,
-    y_cols: &[Vec<f64>],
-    b_mat: &[f64],
-    nu: f64,
-    noise_variance: f64,
-) -> Result<(Vec<f64>, Vec<f64>)> {
     let mut chol = IncrementalCholesky::with_capacity(m);
-    let mut b_work = b_mat.to_vec();
+    let mut b_work = k_mm.clone();
     let diag_scale = (0..m)
-        .map(|i| b_mat[i * m + i].abs())
+        .map(|i| k_mm[i * m + i].abs())
         .fold(0.0_f64, f64::max)
         .max(1e-12);
     let mut jitter = 1e-12 * diag_scale;
@@ -1240,7 +1181,7 @@ fn factor_z_into_eigenbasis(
 
     for _ in 0..10 {
         for i in 0..m {
-            b_work[i * m + i] = b_mat[i * m + i] + jitter;
+            b_work[i * m + i] = k_mm[i * m + i] + jitter;
         }
 
         if chol.factor_dense_in_place(m, &b_work).is_ok() {
@@ -1248,29 +1189,27 @@ fn factor_z_into_eigenbasis(
             break;
         }
 
-        b_work.copy_from_slice(b_mat);
+        b_work.copy_from_slice(&k_mm);
         jitter *= 10.0;
     }
 
     if !factored {
         return Err(Error::LinearAlgebra(
-            "Nyström Gram matrix factorization failed",
+            "Nyström landmark Gram matrix factorization failed",
         ));
     }
 
-    // Solve Z = Y * C^{-T}: each row i of Z satisfies C * z_i = y_i.
     let mut z_row_major = vec![0.0_f64; n * m];
     let mut row_rhs = vec![0.0_f64; m];
 
     for i in 0..n {
         for c in 0..m {
-            row_rhs[c] = y_cols[c][i];
+            row_rhs[c] = k_nm_cols[c][i];
         }
 
         chol.solve_lower(&row_rhs, &mut z_row_major[i * m..(i + 1) * m])?;
     }
 
-    // Form small m x m symmetric Gram matrix G = Z^T Z.
     let mut gram = vec![0.0_f64; m * m];
 
     for i in 0..n {
@@ -1293,8 +1232,6 @@ fn factor_z_into_eigenbasis(
     }
 
     let (sigma_sq, v_mat) = symmetric_jacobi_eigen(&gram, m);
-
-    // Sort eigenvalues descending and retain strictly positive spectrum.
     let mut order: Vec<usize> = (0..m).collect();
     order.sort_by(|&a, &b| sigma_sq[b].total_cmp(&sigma_sq[a]));
 
@@ -1321,7 +1258,6 @@ fn factor_z_into_eigenbasis(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Pre-scale V_scaled[col_in_z, j] = V[col_in_z, kept[j]] / sigma[kept[j]].
     let mut v_scaled = vec![0.0_f64; m * rank];
 
     for (j, &orig) in kept_indices.iter().enumerate() {
@@ -1332,7 +1268,6 @@ fn factor_z_into_eigenbasis(
         }
     }
 
-    // Form row-major U = Z * V_scaled (n x rank).
     let mut basis_u = vec![0.0_f64; n * rank];
 
     for i in 0..n {
@@ -1351,8 +1286,6 @@ fn factor_z_into_eigenbasis(
     Ok((basis_u, eigvals))
 }
 
-/// Classic cyclic Jacobi eigendecomposition for a small symmetric `m x m` matrix
-/// returning `(eigenvalues, eigenvectors_row_major)` (`V^T V = I`, `A V = V diag(eig)`).
 fn symmetric_jacobi_eigen(a_in: &[f64], m: usize) -> (Vec<f64>, Vec<f64>) {
     let mut a = a_in.to_vec();
     let mut v = vec![0.0_f64; m * m];
@@ -1361,9 +1294,7 @@ fn symmetric_jacobi_eigen(a_in: &[f64], m: usize) -> (Vec<f64>, Vec<f64>) {
         v[i * m + i] = 1.0;
     }
 
-    let max_sweeps = 60_usize;
-
-    for _ in 0..max_sweeps {
+    for _ in 0..60_usize {
         let mut max_off = 0.0_f64;
 
         for p in 0..m {
@@ -1434,8 +1365,6 @@ fn symmetric_jacobi_eigen(a_in: &[f64], m: usize) -> (Vec<f64>, Vec<f64>) {
     (eigs, v)
 }
 
-/// Deterministic farthest-point landmark ordering of length `count` (`count <= n`)
-/// in $O(n \cdot \text{count} \cdot d)$ time with zero randomness drift.
 fn select_farthest_landmarks(
     n: usize,
     dim: usize,

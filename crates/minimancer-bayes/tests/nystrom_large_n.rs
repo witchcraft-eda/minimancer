@@ -68,6 +68,10 @@ fn nystrom_pcg_matches_dense_gp_and_triggers_incremental_rank_doubling() {
 
     let rep = nystrom_pcg.fit_report();
     assert!(
+        nystrom_pcg.gemmstone_pcg().is_some(),
+        "Randomized NystromGp must expose its underlying gemmstone-lowrank NystromPcg"
+    );
+    assert!(
         rep.rank_doublings >= 1,
         "expected incremental rank doubling from 16, got report={rep:?}"
     );
@@ -107,6 +111,60 @@ fn nystrom_pcg_matches_dense_gp_and_triggers_incremental_rank_doubling() {
         max_mean_err < 1e-4,
         "Nyström PCG mean error vs dense GP too large: {max_mean_err}"
     );
+
+    // Verify parallel executor bridging straight into gemmstone-lowrank's NystromPcg!
+    #[cfg(feature = "parallel")]
+    {
+        let sched = cauldrun_scheduler::WorkScheduler::global();
+        let par_nys = NystromGp::fit_parallel(
+            &pt_refs,
+            &vals,
+            kernel.clone(),
+            noise,
+            NystromGpOptions {
+                initial_rank: 16,
+                max_rank: 128,
+                rank_tol: 0.5,
+                adaptive_rank_doubling: true,
+                sketch_kind: NystromSketchKind::Randomized,
+                solve_mode: NystromSolveMode::Pcg,
+                pcg_tol: 1e-7,
+                pcg_max_iters: 80,
+                seed: 42,
+            },
+            sched,
+            cauldrun_core::JobPriority::Interactive,
+        )
+        .unwrap();
+
+        assert!(par_nys.gemmstone_pcg().is_some());
+        assert!(par_nys.fit_report().pcg_relative_residual <= 1e-6);
+
+        let p_seq = nystrom_pcg.predict(&[0.3, 0.4, 0.5, 0.6]).unwrap();
+        let p_par = par_nys.predict(&[0.3, 0.4, 0.5, 0.6]).unwrap();
+        assert!((p_seq.mean - p_par.mean).abs() < 1e-5);
+    }
+
+    // Verify serde round-trip (gemmstone_pcg is skipped and fallback PCG/predict stays exact).
+    #[cfg(feature = "serde")]
+    {
+        let bytes = serde_json::to_vec(&nystrom_pcg).unwrap();
+        let restored: NystromGp = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.gemmstone_pcg().is_none());
+
+        let q = [0.25, 0.5, 0.75, 0.1];
+        let p_orig = nystrom_pcg.predict(&q).unwrap();
+        let p_rest = restored.predict(&q).unwrap();
+        assert!((p_orig.mean - p_rest.mean).abs() < 1e-12);
+        assert!((p_orig.variance - p_rest.variance).abs() < 1e-12);
+
+        let mut ws_rest = NystromPcgWorkspace::with_capacity(restored.len(), restored.rank());
+        let mut x_out = vec![0.0_f64; restored.len()];
+        let (_, rr) = restored
+            .solve_pcg_with_workspace(&vals, &mut x_out, 1e-6, 80, &mut ws_rest)
+            .unwrap();
+        assert!(rr <= 1e-6);
+    }
 }
 
 #[test]

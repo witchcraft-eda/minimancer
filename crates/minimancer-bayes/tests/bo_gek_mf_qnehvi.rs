@@ -701,3 +701,219 @@ fn serde_checkpoint_roundtrip_preserves_bo_mf_and_mobo_state() {
     let mobo2 = MultiObjectiveBayesianOptimizer::from_checkpoint(cp_mo).unwrap();
     assert!((mobo.hypervolume().unwrap() - mobo2.hypervolume().unwrap()).abs() < 1e-12);
 }
+
+#[test]
+fn turbo_and_qnehvi_rounding_aware_mixed_eda_sizing_never_freeze_or_duplicate() {
+    use minimancer_core::ESeries;
+
+    // 1. Rounding-aware TuRBO on mixed continuous + nf / m / unit_cap / E24 resistor space
+    //    with aggressively tight initial_length so naive trust regions would freeze!
+    let space = DesignSpace::new(vec![
+        VariableSpec::log_scale(2.0e-6, 200.0e-6).with_name("i_bias"),
+        VariableSpec::fingers(1, 12).with_name("nf"),
+        VariableSpec::multiplicity(1, 6).with_name("m"),
+        VariableSpec::unit_cap_count(1, 16).with_name("c_units"),
+        VariableSpec::e_series(ESeries::E24, 1.0e3, 100.0e3)
+            .unwrap()
+            .with_name("r_fb"),
+    ])
+    .unwrap();
+
+    let target = [30.0e-6, 7.0, 4.0, 10.0, 22.0e3];
+    let target_u = space.encode(&target).unwrap();
+
+    let mut turbo = BayesianOptimizer::new(
+        space.clone(),
+        BoOptions {
+            num_initial_points: 8,
+            use_gradients: false,
+            use_ard: true,
+            refit_interval: 3,
+            acq_options: AcquisitionOptOptions {
+                num_screen_samples: 256,
+                num_restarts: 4,
+                lbfgs_max_iters: 15,
+            },
+            turbo: Some(TurboOptions {
+                initial_length: 0.12,
+                min_length: 0.005,
+                success_tolerance: 2,
+                failure_tolerance: 2,
+                ..TurboOptions::default()
+            }),
+            seed: 2026,
+            ..BoOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut seen_turbo_cells: Vec<Vec<f64>> = Vec::new();
+    let mut init_best = f64::INFINITY;
+
+    while turbo.evaluations() < 40 {
+        let batch = turbo.ask(2).unwrap();
+        let mut evals = Vec::with_capacity(batch.len());
+
+        for c in &batch {
+            // Every proposal must be strictly snapped onto valid physical values.
+            let mut snapped = c.point.clone();
+            space.snap_into(&mut snapped).unwrap();
+
+            for (&a, &b) in c.point.iter().zip(&snapped) {
+                assert!(
+                    (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                    "TuRBO proposed unsnapped EDA design: {:?}",
+                    c.point
+                );
+            }
+
+            // Must NEVER duplicate an already-proposed snapped design!
+            let dup = seen_turbo_cells.iter().any(|prev| {
+                prev.iter()
+                    .zip(&c.unit_point)
+                    .map(|(&a, &b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    < 1e-10
+            });
+            assert!(
+                !dup,
+                "TuRBO proposed duplicate snapped EDA design at eval {}: {:?}",
+                seen_turbo_cells.len(),
+                c.point
+            );
+            seen_turbo_cells.push(c.unit_point.clone());
+
+            let loss: f64 = c
+                .unit_point
+                .iter()
+                .zip(&target_u)
+                .map(|(&a, &b)| (a - b).powi(2))
+                .sum();
+
+            if seen_turbo_cells.len() <= 8 {
+                init_best = init_best.min(loss);
+            }
+
+            evals.push(TrialEvaluation::scalar(c.id, loss));
+        }
+
+        turbo.tell(&evals).unwrap();
+    }
+
+    let final_best = turbo.best().unwrap();
+    assert!(
+        final_best.scalar_value() < 0.25 * init_best,
+        "rounding-aware TuRBO did not improve sufficiently: init_best={init_best:.4}, final={:.4}",
+        final_best.scalar_value()
+    );
+
+    // 2. Rounding-aware qNEHVI on mixed continuous + 50nm grid + nf + NFIN + E96 resistor
+    //    bi-objective EDA Pareto front (minimize [error_bw, power])!
+    let mo_space = DesignSpace::new(vec![
+        VariableSpec::log_scale(5.0e-6, 500.0e-6).with_name("i_bias"),
+        VariableSpec::grid(0.5e-6, 8.0e-6, 50.0e-9).with_name("w_in"),
+        VariableSpec::fingers(1, 10).with_name("nf"),
+        VariableSpec::finfet_nfin(2, 16).with_name("nfin"),
+        VariableSpec::e_series(ESeries::E96, 1.0e3, 100.0e3)
+            .unwrap()
+            .with_name("r_load"),
+    ])
+    .unwrap();
+
+    let eval_eda_mo = |u: &[f64]| -> Vec<f64> {
+        let f1 = 0.2 + 0.8 * u[0] + 0.4 * (u[1] - 0.6).powi(2) + 0.3 * (u[2] - 0.5).powi(2);
+        let f2 =
+            0.2 + 0.8 * (1.0 - u[0]) + 0.4 * (u[3] - 0.55).powi(2) + 0.3 * (u[4] - 0.45).powi(2);
+        vec![f1, f2]
+    };
+
+    let mut mobo = MultiObjectiveBayesianOptimizer::new(
+        mo_space.clone(),
+        MoboOptions {
+            num_initial_points: 8,
+            num_screen_samples: 256,
+            num_restarts: 4,
+            qnehvi_mc_samples: 32,
+            refit_interval: 4,
+            seed: 404,
+            ..MoboOptions::new(vec![1.8, 1.8])
+        },
+    )
+    .unwrap();
+
+    let mut seen_mobo_cells: Vec<Vec<f64>> = Vec::new();
+
+    // Initial DOE
+    let init_batch = mobo.ask(8).unwrap();
+    let mut init_evals = Vec::with_capacity(8);
+
+    for c in &init_batch {
+        let mut snapped = c.point.clone();
+        mo_space.snap_into(&mut snapped).unwrap();
+
+        for (&a, &b) in c.point.iter().zip(&snapped) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+
+        seen_mobo_cells.push(c.unit_point.clone());
+        init_evals.push(TrialEvaluation::multi_objective(
+            c.id,
+            eval_eda_mo(&c.unit_point),
+            Vec::new(),
+        ));
+    }
+
+    mobo.tell(&init_evals).unwrap();
+    let hv_init = mobo.hypervolume().unwrap();
+
+    // 8 q=2 batches (16 qNEHVI proposals)
+    for _ in 0..8 {
+        let batch = mobo.ask(2).unwrap();
+        let mut evals = Vec::with_capacity(2);
+
+        for c in &batch {
+            let mut snapped = c.point.clone();
+            mo_space.snap_into(&mut snapped).unwrap();
+
+            for (&a, &b) in c.point.iter().zip(&snapped) {
+                assert!(
+                    (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                    "qNEHVI proposed unsnapped EDA design: {:?}",
+                    c.point
+                );
+            }
+
+            let dup = seen_mobo_cells.iter().any(|prev| {
+                prev.iter()
+                    .zip(&c.unit_point)
+                    .map(|(&a, &b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    < 1e-9
+            });
+            assert!(
+                !dup,
+                "qNEHVI proposed duplicate snapped EDA design at eval {}: {:?}",
+                seen_mobo_cells.len(),
+                c.point
+            );
+
+            seen_mobo_cells.push(c.unit_point.clone());
+            evals.push(TrialEvaluation::multi_objective(
+                c.id,
+                eval_eda_mo(&c.unit_point),
+                Vec::new(),
+            ));
+        }
+
+        mobo.tell(&evals).unwrap();
+    }
+
+    // Exact theoretical global Pareto hypervolume for f1 + f2 = 1.2 under [1.8, 1.8]
+    // is 1.6^2 - 0.5 * 0.8^2 = 2.24. Verify qNEHVI reaches > 94% of theoretical max!
+    let hv_final = mobo.hypervolume().unwrap();
+    let hv_max = 2.24_f64;
+    assert!(
+        hv_final > hv_init + 0.18 && hv_final >= 0.94 * hv_max,
+        "rounding-aware qNEHVI failed to approach EDA Pareto front: init={hv_init:.4}, final={hv_final:.4}, theoretical_max={hv_max:.4}"
+    );
+}

@@ -30,7 +30,7 @@ pub use problem::{
     MultiFidelityObjective, MultiObjective, Objective, SparseConstrainedProblem, SparseEntry,
 };
 pub use rng::CounterRng;
-pub use space::{DesignSpace, VariableKind, VariableSpec};
+pub use space::{DesignSpace, ESeries, VariableKind, VariableSpec};
 
 #[cfg(test)]
 mod tests {
@@ -409,5 +409,92 @@ mod tests {
 
         assert!(cancelled_res.is_none());
         assert_eq!(cancelled_solver.evaluations(), 0);
+    }
+
+    #[test]
+    fn e_series_discrete_set_and_rounding_aware_eda_geometry() {
+        assert_eq!(ESeries::E6.mantissas().len(), 6);
+        assert_eq!(ESeries::E12.mantissas().len(), 12);
+        assert_eq!(ESeries::E24.mantissas().len(), 24);
+        assert_eq!(ESeries::E48.mantissas().len(), 48);
+        assert_eq!(ESeries::E96.mantissas().len(), 96);
+
+        for series in [
+            ESeries::E6,
+            ESeries::E12,
+            ESeries::E24,
+            ESeries::E48,
+            ESeries::E96,
+        ] {
+            let m = series.mantissas();
+
+            for w in m.windows(2) {
+                assert!(
+                    w[1] > w[0],
+                    "E-series mantissas must be strictly increasing"
+                );
+            }
+        }
+
+        let r_e96 = VariableSpec::e_series(ESeries::E96, 1.0e3, 100.0e3)
+            .unwrap()
+            .with_name("r_load");
+
+        // 2 decades of E96 + endpoint 100k = 193 standard values.
+        assert_eq!(r_e96.discrete_count(), Some(193));
+        assert!((r_e96.snap(4_995.0) - 4_990.0).abs() < 1e-6);
+        assert!((r_e96.snap(10_150.0) - 10_200.0).abs() < 1e-6);
+
+        let u_10k = r_e96.encode(10_000.0);
+        let u_next = r_e96.step_discrete(u_10k, 1);
+        let u_prev = r_e96.step_discrete(u_10k, -1);
+        assert!((r_e96.decode(u_10k) - 10_000.0).abs() < 1e-6);
+        assert!((r_e96.decode(u_next) - 10_200.0).abs() < 1e-6);
+        assert!((r_e96.decode(u_prev) - 9_760.0).abs() < 1e-6);
+
+        // Mixed analog/FinFET EDA DesignSpace.
+        let space = DesignSpace::new(vec![
+            VariableSpec::log_scale(1e-6, 1e-3).with_name("i_bias"),
+            VariableSpec::grid(0.5e-6, 10.0e-6, 50e-9).with_name("w_in"),
+            VariableSpec::fingers(1, 16).with_name("nf"),
+            VariableSpec::multiplicity(1, 8).with_name("m"),
+            VariableSpec::finfet_nfin(2, 24).with_name("nfin"),
+            VariableSpec::unit_cap_count(1, 32).with_name("c_units"),
+            r_e96,
+        ])
+        .unwrap();
+
+        assert!(space.has_discrete());
+
+        // Even at tiny trust-region half-widths (1e-4) AND at lower boundary (nf = 1),
+        // rounding_aware_box must guarantee every discrete axis reaches >= 1 adjacent slot!
+        let center_phys = [20e-6, 0.5e-6, 1.0, 4.0, 24.0, 10.0, 10_000.0];
+        let center_u = space.encode(&center_phys).unwrap();
+        let tiny_hw = [1e-4_f64; 7];
+        let (lo, hi) = space.rounding_aware_box(&center_u, &tiny_hw).unwrap();
+
+        // Continuous log_scale axis stays tight.
+        assert!(hi[0] - lo[0] < 1e-2);
+
+        // Boundary discrete axes (w_in at min, nf = 1 at min, nfin = 24 at max) can all step!
+        assert!(space.variables()[1].decode(hi[1]) > 0.5e-6 + 1e-9);
+        assert_eq!(space.variables()[2].decode(hi[2]), 2.0);
+        assert_eq!(space.variables()[3].decode(lo[3]), 3.0);
+        assert_eq!(space.variables()[3].decode(hi[3]), 5.0);
+        assert_eq!(space.variables()[4].decode(lo[4]), 23.0);
+        assert_eq!(space.variables()[5].decode(lo[5]), 9.0);
+        assert_eq!(space.variables()[5].decode(hi[5]), 11.0);
+        assert!((space.variables()[6].decode(lo[6]) - 9_760.0).abs() < 1e-6);
+        assert!((space.variables()[6].decode(hi[6]) - 10_200.0).abs() < 1e-6);
+
+        // Zero-alloc snap_unit_into produces canonical unit coordinates and exact physical decode.
+        let mut snapped_u = [0.0_f64; 7];
+        let mut phys_out = [0.0_f64; 7];
+        space
+            .snap_unit_into(&center_u, &mut snapped_u, &mut phys_out)
+            .unwrap();
+        assert_eq!(phys_out[2], 1.0);
+        assert_eq!(phys_out[4], 24.0);
+        assert!((phys_out[6] - 10_000.0).abs() < 1e-6);
     }
 }

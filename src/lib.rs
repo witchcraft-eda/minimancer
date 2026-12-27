@@ -69,7 +69,7 @@ pub use minimancer_bayes::{
 
 pub use minimancer_core::{
     AskTellSolver, AtomicStop, BestSolution, Bounds, Candidate, ConstrainedProblem, CounterRng,
-    DesignSpace, Error, EvalBudget, FnGradObjective, FnObjective, LeastSquaresResidual,
+    DesignSpace, ESeries, Error, EvalBudget, FnGradObjective, FnObjective, LeastSquaresResidual,
     MultiFidelityObjective, MultiObjective, NoStop, Objective, OptimizationResult, Result,
     SparseConstrainedProblem, SparseEntry, StopSignal, TerminationReason, TrialEvaluation,
     TrialStatus, VariableKind, VariableSpec, run_ask_tell_sync,
