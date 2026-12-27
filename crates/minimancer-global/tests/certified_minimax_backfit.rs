@@ -642,10 +642,14 @@ fn bayesian_backfitter_sbc_calibration_matches_exact_gaussian_posterior_for_nuts
         (11.0_f64 / 21.0).sqrt(),
     ];
 
+    // With `MassMatrixAdaptation::Dense`, the preconditioned 3D Gaussian modes all
+    // oscillate at unit frequency ($\omega = 1$). At the dual-averaged step size
+    // $\epsilon \approx 0.75$, `num_leapfrog_steps = 3` targets the quarter-period
+    // ($T \approx \pi/2$) and avoids fixed-L harmonic U-turn resonances at $k\pi$.
     for sampler in [
         BackfitSampler::Nuts,
         BackfitSampler::Hmc {
-            num_leapfrog_steps: 12,
+            num_leapfrog_steps: 3,
         },
     ] {
         let bf = BayesianBackfitter::new(BackfitOptions {
