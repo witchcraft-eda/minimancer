@@ -25,7 +25,7 @@ fuzz_target!(|data: &[u8]| {
     let mut specs = Vec::with_capacity(n_vars);
 
     for i in 0..n_vars {
-        let kind = data.get(off).copied().unwrap_or(0) % 7;
+        let kind = data.get(off).copied().unwrap_or(0) % 8;
         off += 1;
 
         let lo = read_f64(data, &mut off);
@@ -36,14 +36,19 @@ fuzz_target!(|data: &[u8]| {
             0 => VariableSpec::continuous(lo, hi).with_name(name),
             1 => VariableSpec::log_scale(lo.abs().max(1e-6), hi.abs().max(1e-6)).with_name(name),
             2 => VariableSpec::grid(lo, hi, read_f64(data, &mut off).abs()).with_name(name),
-            3 => VariableSpec::integer(
-                (lo as i64).clamp(-50, 50),
-                (hi as i64).clamp(-50, 50),
+            3 => VariableSpec::integer((lo as i64).clamp(-50, 50), (hi as i64).clamp(-50, 50))
+                .with_name(name),
+            4 => VariableSpec::log_grid(
+                lo.abs().max(1e-6),
+                hi.abs().max(1e-6),
+                read_f64(data, &mut off).abs(),
             )
             .with_name(name),
-            4 => VariableSpec::categorical(((data.get(off).copied().unwrap_or(2) as usize) % 6).max(1))
-                .with_name(name),
-            5 => {
+            5 => VariableSpec::categorical(
+                ((data.get(off).copied().unwrap_or(2) as usize) % 6).max(1),
+            )
+            .with_name(name),
+            6 => {
                 let series = match data.get(off).copied().unwrap_or(0) % 5 {
                     0 => ESeries::E6,
                     1 => ESeries::E12,

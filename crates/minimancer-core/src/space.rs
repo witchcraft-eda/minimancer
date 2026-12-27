@@ -478,8 +478,13 @@ impl VariableSpec {
                 if *max <= *min || *step <= 0.0 {
                     Some(1)
                 } else {
-                    let steps = ((*max - *min) / *step).floor().max(0.0);
-                    Some((steps as usize).saturating_add(1))
+                    let steps = grid_step_count(*max, *min, *step, false);
+
+                    if !steps.is_finite() {
+                        Some(usize::MAX)
+                    } else {
+                        Some((steps.max(0.0) as usize).saturating_add(1))
+                    }
                 }
             }
             VariableKind::Integer { min, max } => {
@@ -509,17 +514,39 @@ impl VariableSpec {
                 }
 
                 if !*log_scale {
-                    Some((*step / (*max - *min)).clamp(0.0, 1.0))
+                    let span = *max - *min;
+                    let ratio = if span.is_finite() {
+                        *step / span
+                    } else {
+                        let half_span = 0.5 * *max - 0.5 * *min;
+
+                        if !half_span.is_finite() || half_span <= 0.0 {
+                            0.0
+                        } else {
+                            (0.5 * *step) / half_span
+                        }
+                    };
+
+                    Some(if ratio.is_finite() {
+                        ratio.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    })
                 } else {
                     let cur = self.decode(u);
                     let u_cur = self.encode(cur);
-                    let adj = if cur + *step <= *max + 1e-12 * step.abs().max(1.0) {
+                    let adj = if *max - cur >= *step * (1.0 - 1e-12) {
                         snap_to_grid(cur + *step, *min, *max, *step)
                     } else {
                         snap_to_grid(cur - *step, *min, *max, *step)
                     };
                     let du = (self.encode(adj) - u_cur).abs();
-                    Some(du.clamp(0.0, 1.0))
+
+                    Some(if du.is_finite() {
+                        du.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    })
                 }
             }
             VariableKind::Integer { min, max } => {
@@ -555,7 +582,7 @@ impl VariableSpec {
     #[inline]
     #[must_use]
     pub fn step_discrete(&self, u: f64, delta_steps: i64) -> f64 {
-        let uc = u.clamp(0.0, 1.0);
+        let uc = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
 
         match &self.kind {
             VariableKind::Continuous { .. } | VariableKind::LogScale { .. } => uc,
@@ -565,11 +592,24 @@ impl VariableSpec {
                 }
 
                 let cur_x = self.decode(uc);
-                let cur_k = ((cur_x - *min) / *step).round() as i128;
-                let max_k = ((*max - *min) / *step).floor().max(0.0) as i128;
-                let target_k = (cur_k + delta_steps as i128).clamp(0, max_k);
-                let target_x = (*min + (target_k as f64) * *step).clamp(*min, *max);
-                self.encode(target_x)
+                let cur_k_f = grid_step_count(cur_x, *min, *step, true);
+                let max_k_f = grid_step_count(*max, *min, *step, false);
+
+                if !cur_k_f.is_finite() || !max_k_f.is_finite() {
+                    return self.encode(cur_x);
+                }
+
+                let cur_k = cur_k_f as i128;
+                let max_k = max_k_f.max(0.0) as i128;
+                let target_k = cur_k.saturating_add(delta_steps as i128).clamp(0, max_k);
+                let target_x = add_scaled_step(*min, target_k as f64, *step);
+                let clamped_x = if target_x.is_finite() {
+                    target_x.clamp(*min, *max)
+                } else {
+                    *max
+                };
+
+                self.encode(clamped_x)
             }
             VariableKind::Integer { min, max } => {
                 if *max <= *min {
@@ -636,47 +676,31 @@ impl VariableSpec {
     #[inline]
     #[must_use]
     pub fn decode(&self, u: f64) -> f64 {
-        let uc = u.clamp(0.0, 1.0);
+        let uc = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
 
         match &self.kind {
-            VariableKind::Continuous { min, max } => {
-                if *max == *min {
-                    *min
-                } else {
-                    (*min + uc * (*max - *min)).clamp(*min, *max)
-                }
-            }
-            VariableKind::LogScale { min, max } => {
-                if *max == *min {
-                    *min
-                } else {
-                    let ln_min = min.ln();
-                    let ln_max = max.ln();
-                    (ln_min + uc * (ln_max - ln_min)).exp().clamp(*min, *max)
-                }
-            }
+            VariableKind::Continuous { min, max } => lerp_finite(*min, *max, uc),
+            VariableKind::LogScale { min, max } => decode_log(*min, *max, uc),
             VariableKind::Grid {
                 min,
                 max,
                 step,
                 log_scale,
             } => {
-                if *max == *min {
+                if *max <= *min {
                     return *min;
                 }
 
                 let raw = if *log_scale {
-                    let ln_min = min.ln();
-                    let ln_max = max.ln();
-                    (ln_min + uc * (ln_max - ln_min)).exp()
+                    decode_log(*min, *max, uc)
                 } else {
-                    *min + uc * (*max - *min)
+                    lerp_finite(*min, *max, uc)
                 };
 
                 snap_to_grid(raw, *min, *max, *step)
             }
             VariableKind::Integer { min, max } => {
-                if *max == *min {
+                if *max <= *min {
                     return *min as f64;
                 }
 
@@ -710,28 +734,13 @@ impl VariableSpec {
     #[inline]
     #[must_use]
     pub fn encode(&self, x: f64) -> f64 {
+        if x.is_nan() {
+            return 0.5;
+        }
+
         match &self.kind {
-            VariableKind::Continuous { min, max } => {
-                let xc = x.clamp(*min, *max);
-                let span = *max - *min;
-
-                if span <= 0.0 {
-                    0.5
-                } else {
-                    ((xc - *min) / span).clamp(0.0, 1.0)
-                }
-            }
-            VariableKind::LogScale { min, max } => {
-                let xc = x.clamp(*min, *max);
-
-                if *max <= *min {
-                    0.5
-                } else {
-                    let ln_min = min.ln();
-                    let ln_max = max.ln();
-                    ((xc.ln() - ln_min) / (ln_max - ln_min)).clamp(0.0, 1.0)
-                }
-            }
+            VariableKind::Continuous { min, max } => encode_linear(x, *min, *max),
+            VariableKind::LogScale { min, max } => encode_log(x, *min, *max),
             VariableKind::Grid {
                 min,
                 max,
@@ -745,11 +754,9 @@ impl VariableSpec {
                 }
 
                 if *log_scale {
-                    let ln_min = min.ln();
-                    let ln_max = max.ln();
-                    ((snapped.ln() - ln_min) / (ln_max - ln_min)).clamp(0.0, 1.0)
+                    encode_log(snapped, *min, *max)
                 } else {
-                    ((snapped - *min) / (*max - *min)).clamp(0.0, 1.0)
+                    encode_linear(snapped, *min, *max)
                 }
             }
             VariableKind::Integer { min, max } => {
@@ -789,16 +796,30 @@ impl VariableSpec {
     pub fn snap(&self, x: f64) -> f64 {
         match &self.kind {
             VariableKind::Continuous { min, max } | VariableKind::LogScale { min, max } => {
-                x.clamp(*min, *max)
+                if x.is_nan() {
+                    *min
+                } else {
+                    x.clamp(*min, *max)
+                }
             }
             VariableKind::Grid { min, max, step, .. } => snap_to_grid(x, *min, *max, *step),
-            VariableKind::Integer { min, max } => x.round().clamp(*min as f64, *max as f64),
+            VariableKind::Integer { min, max } => {
+                if x.is_nan() {
+                    *min as f64
+                } else {
+                    x.round().clamp(*min as f64, *max as f64)
+                }
+            }
             VariableKind::Categorical { count } => {
-                x.round().clamp(0.0, count.saturating_sub(1) as f64)
+                if x.is_nan() {
+                    0.0
+                } else {
+                    x.round().clamp(0.0, count.saturating_sub(1) as f64)
+                }
             }
             VariableKind::DiscreteSet { values } => {
                 if values.is_empty() {
-                    x
+                    if x.is_nan() { 0.0 } else { x }
                 } else {
                     values[nearest_discrete_index(values, x)]
                 }
@@ -810,7 +831,7 @@ impl VariableSpec {
     #[inline]
     #[must_use]
     pub fn d_decode_du(&self, u: f64) -> f64 {
-        let uc = u.clamp(0.0, 1.0);
+        let uc = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
 
         match &self.kind {
             VariableKind::Continuous { min, max } => *max - *min,
@@ -820,7 +841,12 @@ impl VariableSpec {
                 } else {
                     let ln_min = min.ln();
                     let ln_span = max.ln() - ln_min;
-                    ln_span * (ln_min + uc * ln_span).exp()
+
+                    if !ln_span.is_finite() || ln_span <= 0.0 {
+                        0.0
+                    } else {
+                        ln_span * (ln_min + uc * ln_span).exp()
+                    }
                 }
             }
             VariableKind::Grid {
@@ -834,7 +860,12 @@ impl VariableSpec {
                 } else if *log_scale {
                     let ln_min = min.ln();
                     let ln_span = max.ln() - ln_min;
-                    ln_span * (ln_min + uc * ln_span).exp()
+
+                    if !ln_span.is_finite() || ln_span <= 0.0 {
+                        0.0
+                    } else {
+                        ln_span * (ln_min + uc * ln_span).exp()
+                    }
                 } else {
                     *max - *min
                 }
@@ -862,7 +893,7 @@ impl VariableSpec {
 fn nearest_discrete_index(values: &[f64], x: f64) -> usize {
     let m = values.len();
 
-    if m <= 1 || x <= values[0] {
+    if m <= 1 || x.is_nan() || x <= values[0] {
         return 0;
     }
 
@@ -889,22 +920,193 @@ fn nearest_discrete_index(values: &[f64], x: f64) -> usize {
         let log_mid = 0.5 * (lo.ln() + hi.ln());
 
         if x.ln() < log_mid { pos - 1 } else { pos }
-    } else if (x - lo).abs() <= (hi - x).abs() {
-        pos - 1
     } else {
-        pos
+        let d_lo = x - lo;
+        let d_hi = hi - x;
+
+        if d_lo.is_finite() && d_hi.is_finite() {
+            if d_lo <= d_hi { pos - 1 } else { pos }
+        } else if 0.5 * x - 0.5 * lo <= 0.5 * hi - 0.5 * x {
+            pos - 1
+        } else {
+            pos
+        }
+    }
+}
+
+#[inline]
+fn grid_step_count(val: f64, min: f64, step: f64, round: bool) -> f64 {
+    let offset = val - min;
+    let ratio = if offset.is_finite() {
+        offset / step
+    } else {
+        let half_step = 0.5 * step;
+
+        if half_step <= 0.0 {
+            return f64::INFINITY;
+        }
+
+        (0.5 * val - 0.5 * min) / half_step
+    };
+
+    if round { ratio.round() } else { ratio.floor() }
+}
+
+#[inline]
+fn lerp_finite(min: f64, max: f64, uc: f64) -> f64 {
+    if max <= min {
+        return min;
+    }
+
+    let span = max - min;
+    let val = if span.is_finite() {
+        min + uc * span
+    } else {
+        (1.0 - uc) * min + uc * max
+    };
+
+    val.clamp(min, max)
+}
+
+#[inline]
+fn decode_log(min: f64, max: f64, uc: f64) -> f64 {
+    if max <= min {
+        return min;
+    }
+
+    let ln_min = min.ln();
+    let ln_max = max.ln();
+    let ln_span = ln_max - ln_min;
+
+    if !ln_span.is_finite() || ln_span <= 0.0 {
+        return lerp_finite(min, max, uc);
+    }
+
+    (ln_min + uc * ln_span).exp().clamp(min, max)
+}
+
+#[inline]
+fn encode_linear(x: f64, min: f64, max: f64) -> f64 {
+    if max <= min {
+        return 0.5;
+    }
+
+    let xc = x.clamp(min, max);
+    let span = max - min;
+
+    let u = if span.is_finite() {
+        (xc - min) / span
+    } else {
+        let half_min = 0.5 * min;
+        let half_max = 0.5 * max;
+        let half_span = half_max - half_min;
+
+        if !half_span.is_finite() || half_span <= 0.0 {
+            0.5
+        } else {
+            (0.5 * xc - half_min) / half_span
+        }
+    };
+
+    if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+#[inline]
+fn encode_log(x: f64, min: f64, max: f64) -> f64 {
+    if max <= min {
+        return 0.5;
+    }
+
+    let xc = x.clamp(min, max);
+    let ln_min = min.ln();
+    let ln_max = max.ln();
+    let ln_span = ln_max - ln_min;
+
+    if !ln_span.is_finite() || ln_span <= 0.0 {
+        return encode_linear(xc, min, max);
+    }
+
+    let u = (xc.ln() - ln_min) / ln_span;
+
+    if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+#[inline]
+fn add_scaled_step(min: f64, k: f64, step: f64) -> f64 {
+    let prod = k * step;
+
+    if prod.is_finite() {
+        min + prod
+    } else {
+        let half = 0.5 * min + (0.5 * k) * step;
+        half + half
     }
 }
 
 #[inline]
 fn snap_to_grid(raw: f64, min: f64, max: f64, step: f64) -> f64 {
-    let clamped = raw.clamp(min, max);
-    let k = ((clamped - min) / step).round();
-    let snapped = min + k * step;
+    if max <= min || raw.is_nan() {
+        return min;
+    }
 
-    if snapped > max {
-        let k_down = ((max - min) / step).floor();
-        (min + k_down * step).clamp(min, max)
+    let clamped = raw.clamp(min, max);
+
+    if !step.is_finite() || step <= 0.0 {
+        return clamped;
+    }
+
+    let offset = clamped - min;
+    let k = if offset.is_finite() {
+        (offset / step).round()
+    } else {
+        let half_step = 0.5 * step;
+
+        if half_step <= 0.0 {
+            return clamped;
+        }
+
+        ((0.5 * clamped - 0.5 * min) / half_step).round()
+    };
+
+    if !k.is_finite() {
+        return clamped;
+    }
+
+    let snapped = add_scaled_step(min, k, step);
+
+    if !snapped.is_finite() || snapped > max {
+        let span = max - min;
+        let k_down = if span.is_finite() {
+            (span / step).floor()
+        } else {
+            let half_step = 0.5 * step;
+
+            if half_step <= 0.0 {
+                return clamped;
+            }
+
+            ((0.5 * max - 0.5 * min) / half_step).floor()
+        };
+
+        if !k_down.is_finite() {
+            return max;
+        }
+
+        let down = add_scaled_step(min, k_down, step);
+
+        if down.is_finite() {
+            down.clamp(min, max)
+        } else {
+            max
+        }
     } else {
         snapped.clamp(min, max)
     }
@@ -1176,7 +1378,11 @@ impl DesignSpace {
     #[inline]
     pub fn project_unit_into(&self, u: &mut [f64]) {
         for slot in u.iter_mut().take(self.variables.len()) {
-            *slot = slot.clamp(0.0, 1.0);
+            *slot = if slot.is_nan() {
+                0.0
+            } else {
+                slot.clamp(0.0, 1.0)
+            };
         }
     }
 

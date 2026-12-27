@@ -246,6 +246,58 @@ mod tests {
     }
 
     #[test]
+    fn design_space_handles_extreme_ieee754_spans_and_ulp_tight_log_bounds_without_nan() {
+        // Fuzz regression: when `min < max` differ by only a few ULPs at large magnitude,
+        // `min.ln() == max.ln()` in IEEE-754 f64; and when `max - min` overflows `f64::MAX`,
+        // naive linear/grid encode/decode produced `NaN`.
+        let lo_ulp = f64::from_bits(0x7f06_ffff_ffff_ffef);
+        let hi_ulp = f64::from_bits(0x7f06_ffff_ffff_ffff);
+        assert!(lo_ulp < hi_ulp && lo_ulp.ln() == hi_ulp.ln());
+
+        let space = DesignSpace::new(vec![
+            VariableSpec::continuous(-1.0e308, 1.0e308),
+            VariableSpec::log_scale(lo_ulp, hi_ulp),
+            VariableSpec::log_grid(lo_ulp, hi_ulp, 1.0e-300),
+            VariableSpec::grid(-1.0e308, 1.0e308, 1.0e-300),
+            VariableSpec::grid(-1.0e308, 1.0e308, 1.0e308),
+            VariableSpec::discrete_set(vec![-1.0e308, 0.0, 1.0e308]),
+        ])
+        .unwrap();
+
+        for u_val in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+            let u = [u_val; 6];
+            let phys = space.decode(&u).unwrap();
+            assert!(
+                phys.iter().all(|v| v.is_finite()),
+                "non-finite decode at u={u_val}: {phys:?}"
+            );
+
+            let re_u = space.encode(&phys).unwrap();
+            assert!(
+                re_u.iter()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                "non-finite encode at u={u_val}: {re_u:?}"
+            );
+
+            let (su, snapped_phys) = space.snap_unit(&u).unwrap();
+            assert!(su.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            assert!(snapped_phys.iter().all(|v| v.is_finite()));
+
+            let (lo_b, hi_b) = space.rounding_aware_box(&su, &[1e-4; 6]).unwrap();
+
+            for j in 0..6 {
+                assert!(lo_b[j].is_finite() && hi_b[j].is_finite());
+                assert!(lo_b[j] >= 0.0 && hi_b[j] <= 1.0 && lo_b[j] <= hi_b[j] + 1e-12);
+            }
+
+            for var in space.variables() {
+                let stepped = var.step_discrete(u_val, 1);
+                assert!(stepped.is_finite() && (0.0..=1.0).contains(&stepped));
+            }
+        }
+    }
+
+    #[test]
     fn ask_tell_respects_cancel_token_and_budget() {
         let space = DesignSpace::unit_cube(3).unwrap();
         let mut solver = RandomSearchSolver::new(space, 7);

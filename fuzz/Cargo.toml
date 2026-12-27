@@ -7,6 +7,9 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+[workspace]
+members = ["."]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 minimancer = { path = "..", features = ["std", "local", "global", "bayes", "sparse", "serde"] }
