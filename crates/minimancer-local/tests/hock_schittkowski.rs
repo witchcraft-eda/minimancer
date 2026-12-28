@@ -1217,3 +1217,178 @@ fn sqp_solver_certifies_diverse_constrained_hock_schittkowski_subset_below_1e_8_
         failures.join("\n")
     );
 }
+
+struct AnalyticHs71 {
+    bounds: Bounds,
+}
+
+impl AnalyticHs71 {
+    const OPT_F: f64 = 17.014_017_289_156_367;
+
+    fn new() -> Self {
+        Self {
+            bounds: Bounds::new(vec![1.0; 4], vec![5.0; 4]).unwrap(),
+        }
+    }
+}
+
+impl ConstrainedProblem for AnalyticHs71 {
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn num_inequalities(&self) -> usize {
+        1
+    }
+
+    fn num_equalities(&self) -> usize {
+        1
+    }
+
+    fn eval_objective(&self, x: &[f64]) -> Result<f64> {
+        Ok(x[0] * x[3] * (x[0] + x[1] + x[2]) + x[2])
+    }
+
+    fn eval_objective_grad(&self, x: &[f64], grad: &mut [f64]) -> Result<f64> {
+        grad[0] = x[3] * (2.0 * x[0] + x[1] + x[2]);
+        grad[1] = x[0] * x[3];
+        grad[2] = x[0] * x[3] + 1.0;
+        grad[3] = x[0] * (x[0] + x[1] + x[2]);
+
+        Ok(x[0] * x[3] * (x[0] + x[1] + x[2]) + x[2])
+    }
+
+    fn eval_inequalities(&self, x: &[f64], g: &mut [f64]) -> Result<()> {
+        g[0] = 25.0 - x[0] * x[1] * x[2] * x[3];
+        Ok(())
+    }
+
+    fn eval_inequality_jacobian(&self, x: &[f64], jg: &mut [f64]) -> Result<()> {
+        jg[0] = -x[1] * x[2] * x[3];
+        jg[1] = -x[0] * x[2] * x[3];
+        jg[2] = -x[0] * x[1] * x[3];
+        jg[3] = -x[0] * x[1] * x[2];
+        Ok(())
+    }
+
+    fn eval_equalities(&self, x: &[f64], h: &mut [f64]) -> Result<()> {
+        h[0] = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3] - 40.0;
+        Ok(())
+    }
+
+    fn eval_equality_jacobian(&self, x: &[f64], jh: &mut [f64]) -> Result<()> {
+        jh[0] = 2.0 * x[0];
+        jh[1] = 2.0 * x[1];
+        jh[2] = 2.0 * x[2];
+        jh[3] = 2.0 * x[3];
+        Ok(())
+    }
+
+    fn has_analytic_derivatives(&self) -> bool {
+        true
+    }
+
+    fn has_lagrangian_hessian(&self) -> bool {
+        true
+    }
+
+    fn eval_lagrangian_hessian(
+        &self,
+        x: &[f64],
+        obj_factor: f64,
+        lambda_g: &[f64],
+        lambda_h: &[f64],
+        hess: &mut [f64],
+    ) -> Result<()> {
+        hess.fill(0.0);
+
+        let sf = obj_factor;
+        let lg = lambda_g[0];
+        let lh = lambda_h[0];
+
+        let h00 = sf * (2.0 * x[3]) + 2.0 * lh;
+        let h01 = sf * x[3] - lg * x[2] * x[3];
+        let h02 = sf * x[3] - lg * x[1] * x[3];
+        let h03 = sf * (2.0 * x[0] + x[1] + x[2]) - lg * x[1] * x[2];
+        let h11 = 2.0 * lh;
+        let h12 = -lg * x[0] * x[3];
+        let h13 = sf * x[0] - lg * x[0] * x[2];
+        let h22 = 2.0 * lh;
+        let h23 = sf * x[0] - lg * x[0] * x[1];
+        let h33 = 2.0 * lh;
+
+        hess[0] = h00;
+        hess[1] = h01;
+        hess[2] = h02;
+        hess[3] = h03;
+
+        hess[4] = h01;
+        hess[5] = h11;
+        hess[6] = h12;
+        hess[7] = h13;
+
+        hess[8] = h02;
+        hess[9] = h12;
+        hess[10] = h22;
+        hess[11] = h23;
+
+        hess[12] = h03;
+        hess[13] = h13;
+        hess[14] = h23;
+        hess[15] = h33;
+
+        Ok(())
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        Some(&self.bounds)
+    }
+}
+
+#[test]
+fn sqp_solver_hs71_analytic_exact_hessian_converges_quadratically() {
+    let prob = AnalyticHs71::new();
+    let x0 = [1.0, 5.0, 5.0, 1.0];
+
+    let sqp_exact = SqpSolver::new(SqpOptions {
+        kkt_tol: 1e-9,
+        max_iterations: 50,
+        use_exact_hessian: true,
+        ..SqpOptions::default()
+    });
+    let res_exact = sqp_exact.solve(&prob, &x0, &NoStop).unwrap();
+
+    assert!(
+        res_exact.kkt_residual <= 1e-9,
+        "exact-Hessian HS71 kkt={:.3e}",
+        res_exact.kkt_residual
+    );
+    assert!(
+        (res_exact.value - AnalyticHs71::OPT_F).abs() < 1e-9,
+        "exact-Hessian HS71 f={:.12}",
+        res_exact.value
+    );
+    assert!(
+        res_exact.evaluations <= 25,
+        "expected <= 25 evals on HS71, got {} (iters={})",
+        res_exact.evaluations,
+        res_exact.iterations
+    );
+
+    let sqp_bfgs = SqpSolver::new(SqpOptions {
+        kkt_tol: 1e-9,
+        max_iterations: 50,
+        use_exact_hessian: false,
+        ..SqpOptions::default()
+    });
+    let res_bfgs = sqp_bfgs.solve(&prob, &x0, &NoStop).unwrap();
+
+    assert!(res_bfgs.kkt_residual <= 1e-9);
+    assert!((res_bfgs.value - AnalyticHs71::OPT_F).abs() < 1e-9);
+    assert!(
+        res_bfgs.evaluations <= 25,
+        "expected <= 25 evals with BFGS on HS71, got {} (iters={})",
+        res_bfgs.evaluations,
+        res_bfgs.iterations
+    );
+}

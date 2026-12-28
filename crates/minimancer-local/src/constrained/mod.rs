@@ -80,9 +80,22 @@ pub(crate) fn eval_obj_grad<P: ConstrainedProblem + ?Sized>(
         return problem.eval_objective_grad(x, grad_out);
     }
 
-    let n = problem.dim();
     let f0 = problem.eval_objective(x)?;
     *eval_count += 1;
+    eval_obj_grad_fd_only(problem, x, grad_out, eval_count, grad_count)?;
+
+    Ok(f0)
+}
+
+/// Evaluate central-FD objective gradient when `f(x)` has already been computed.
+pub(crate) fn eval_obj_grad_fd_only<P: ConstrainedProblem + ?Sized>(
+    problem: &P,
+    x: &[f64],
+    grad_out: &mut [f64],
+    eval_count: &mut usize,
+    grad_count: &mut usize,
+) -> Result<()> {
+    let n = problem.dim();
     let mut work = x.to_vec();
 
     for j in 0..n {
@@ -98,7 +111,8 @@ pub(crate) fn eval_obj_grad<P: ConstrainedProblem + ?Sized>(
     }
 
     *grad_count += 1;
-    Ok(f0)
+
+    Ok(())
 }
 
 /// Evaluate inequality Jacobian `m_g × n` (row-major) analytically or via central FD.
@@ -276,6 +290,21 @@ pub(crate) fn compute_dense_kkt(
 /// Ensures $s^\top \hat{y} \ge 0.2 \, s^\top B s$ so $B$ stays strictly SPD.
 pub(crate) fn powell_bfgs_update(b_mat: &mut [f64], n: usize, s: &[f64], y: &[f64]) {
     let mut bs = vec![0.0_f64; n];
+    let mut r = vec![0.0_f64; n];
+
+    powell_bfgs_update_with_scratch(b_mat, n, s, y, &mut bs, &mut r);
+}
+
+/// Zero-allocation Powell-damped BFGS update using caller-owned scratch slices
+/// `bs` and `r` of length `n`.
+pub(crate) fn powell_bfgs_update_with_scratch(
+    b_mat: &mut [f64],
+    n: usize,
+    s: &[f64],
+    y: &[f64],
+    bs: &mut [f64],
+    r: &mut [f64],
+) {
     let mut s_bs = 0.0_f64;
     let mut s_y = 0.0_f64;
 
@@ -308,7 +337,6 @@ pub(crate) fn powell_bfgs_update(b_mat: &mut [f64], n: usize, s: &[f64], y: &[f6
         (0.8 * s_bs / denom).clamp(0.0, 1.0)
     };
 
-    let mut r = vec![0.0_f64; n];
     let mut s_r = 0.0_f64;
 
     for i in 0..n {
