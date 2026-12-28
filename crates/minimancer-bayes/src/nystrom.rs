@@ -407,11 +407,13 @@ impl NystromGp {
         u_proj_scratch: &mut [f64],
     ) {
         apply_nystrom_preconditioner_into(
-            self.n,
-            self.rank,
-            &self.basis_u,
-            &self.prec_diag_delta,
-            self.inv_tail_scale,
+            NystromPrec {
+                n: self.n,
+                rank: self.rank,
+                basis_u: &self.basis_u,
+                diag_delta: &self.prec_diag_delta,
+                inv_tail_scale: self.inv_tail_scale,
+            },
             v,
             z_out,
             u_proj_scratch,
@@ -470,11 +472,13 @@ impl NystromGp {
         let noise = self.noise_variance;
 
         let (iters, rel_res) = run_pcg_fallback(
-            self.n,
-            self.rank,
-            &self.basis_u,
-            &self.prec_diag_delta,
-            self.inv_tail_scale,
+            NystromPrec {
+                n: self.n,
+                rank: self.rank,
+                basis_u: &self.basis_u,
+                diag_delta: &self.prec_diag_delta,
+                inv_tail_scale: self.inv_tail_scale,
+            },
             rhs,
             x_out,
             tol,
@@ -714,11 +718,13 @@ fn fit_core(
                 NystromSolveMode::Woodbury => {
                     let mut u_proj = vec![0.0_f64; rank.max(1)];
                     apply_nystrom_preconditioner_into(
-                        n,
-                        rank,
-                        &basis_u,
-                        &inv_eig_plus_noise,
-                        0.0,
+                        NystromPrec {
+                            n,
+                            rank,
+                            basis_u: &basis_u,
+                            diag_delta: &inv_eig_plus_noise,
+                            inv_tail_scale: 0.0,
+                        },
                         &centered_y,
                         &mut alpha,
                         &mut u_proj,
@@ -840,11 +846,13 @@ fn fit_core(
                 NystromSolveMode::Woodbury => {
                     let mut u_proj = vec![0.0_f64; rank.max(1)];
                     apply_nystrom_preconditioner_into(
-                        n,
-                        rank,
-                        &basis_u,
-                        &inv_eig_plus_noise,
-                        0.0,
+                        NystromPrec {
+                            n,
+                            rank,
+                            basis_u: &basis_u,
+                            diag_delta: &inv_eig_plus_noise,
+                            inv_tail_scale: 0.0,
+                        },
                         &centered_y,
                         &mut alpha,
                         &mut u_proj,
@@ -862,23 +870,23 @@ fn fit_core(
                     let mut ws = NystromPcgWorkspace::with_capacity(n, rank);
                     let mut empty_scratch = MemBuffer::new(StackReq::EMPTY);
 
-                    apply_nystrom_preconditioner_into(
+                    let prec = NystromPrec {
                         n,
                         rank,
-                        &basis_u,
-                        &prec_diag_delta,
+                        basis_u: &basis_u,
+                        diag_delta: &prec_diag_delta,
                         inv_tail_scale,
+                    };
+
+                    apply_nystrom_preconditioner_into(
+                        prec,
                         &centered_y,
                         &mut alpha,
                         &mut ws.u_proj,
                     );
 
                     run_pcg_fallback(
-                        n,
-                        rank,
-                        &basis_u,
-                        &prec_diag_delta,
-                        inv_tail_scale,
+                        prec,
                         &centered_y,
                         &mut alpha,
                         options.pcg_tol,
@@ -992,17 +1000,29 @@ fn dot_unrolled4(a: &[f64], b: &[f64]) -> f64 {
     acc
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_nystrom_preconditioner_into(
+#[derive(Clone, Copy)]
+struct NystromPrec<'a> {
     n: usize,
     rank: usize,
-    basis_u: &[f64],
-    prec_diag_delta: &[f64],
+    basis_u: &'a [f64],
+    diag_delta: &'a [f64],
     inv_tail_scale: f64,
+}
+
+fn apply_nystrom_preconditioner_into(
+    prec: NystromPrec<'_>,
     v: &[f64],
     z_out: &mut [f64],
     u_proj_scratch: &mut [f64],
 ) {
+    let NystromPrec {
+        n,
+        rank,
+        basis_u,
+        diag_delta: prec_diag_delta,
+        inv_tail_scale,
+    } = prec;
+
     if rank == 0 {
         for i in 0..n {
             z_out[i] = v[i] * inv_tail_scale;
@@ -1055,13 +1075,8 @@ fn apply_reg_kernel_op<F>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_pcg_fallback<A>(
-    n: usize,
-    rank: usize,
-    basis_u: &[f64],
-    prec_diag_delta: &[f64],
-    inv_tail_scale: f64,
+    prec: NystromPrec<'_>,
     rhs: &[f64],
     x: &mut [f64],
     tol: f64,
@@ -1072,6 +1087,7 @@ fn run_pcg_fallback<A>(
 where
     A: FnMut(&[f64], &mut [f64]),
 {
+    let n = prec.n;
     let b_norm = dot_unrolled4(rhs, rhs).sqrt();
 
     if b_norm <= 1e-30 {
@@ -1091,16 +1107,7 @@ where
         return (0, rel_res);
     }
 
-    apply_nystrom_preconditioner_into(
-        n,
-        rank,
-        basis_u,
-        prec_diag_delta,
-        inv_tail_scale,
-        &ws.r[..n],
-        &mut ws.z[..n],
-        &mut ws.u_proj,
-    );
+    apply_nystrom_preconditioner_into(prec, &ws.r[..n], &mut ws.z[..n], &mut ws.u_proj);
     ws.p[..n].copy_from_slice(&ws.z[..n]);
     let mut rz = dot_unrolled4(&ws.r[..n], &ws.z[..n]);
     let mut iters = 0_usize;
@@ -1128,16 +1135,7 @@ where
             break;
         }
 
-        apply_nystrom_preconditioner_into(
-            n,
-            rank,
-            basis_u,
-            prec_diag_delta,
-            inv_tail_scale,
-            &ws.r[..n],
-            &mut ws.z[..n],
-            &mut ws.u_proj,
-        );
+        apply_nystrom_preconditioner_into(prec, &ws.r[..n], &mut ws.z[..n], &mut ws.u_proj);
 
         let rz_new = dot_unrolled4(&ws.r[..n], &ws.z[..n]);
         let beta = rz_new / rz;

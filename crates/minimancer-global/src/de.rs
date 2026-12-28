@@ -14,7 +14,13 @@ use minimancer_core::{
     TerminationReason, TrialEvaluation, TrialStatus,
 };
 
+use crate::de_polish::{DePolishState, PolishCandidateKind};
 use crate::sampling::{InitSampling, generate_unit_samples};
+
+#[cfg(feature = "serde")]
+const fn default_auto_polish() -> bool {
+    true
+}
 
 /// Mutation and parameter-adaptation strategy for [`DifferentialEvolution`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +67,11 @@ pub struct DeOptions {
     pub seed: u64,
     /// Stop early if all population objectives lie within `tol_fun` (default `0.0`, disabled).
     pub tol_fun: f64,
+    /// Enable automatic ask-tell local projected `L-BFGS-B` polishing of the best
+    /// continuous feasible incumbent once population diversity collapses or
+    /// stagnation is detected (default `true`; ignored on discrete spaces).
+    #[cfg_attr(feature = "serde", serde(default = "default_auto_polish"))]
+    pub auto_polish: bool,
 }
 
 impl Default for DeOptions {
@@ -78,6 +89,7 @@ impl Default for DeOptions {
             init_sampling: InitSampling::OwenSobol,
             seed: 42,
             tol_fun: 0.0,
+            auto_polish: true,
         }
     }
 }
@@ -92,11 +104,19 @@ struct DeIndividual {
     feasible: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum TrialOrigin {
+    Init,
+    Mutated { parent_idx: usize },
+    Polish(PolishCandidateKind),
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct PendingTrial {
     cand: Candidate,
-    parent_idx: Option<usize>,
+    origin: TrialOrigin,
     f_used: f64,
     cr_used: f64,
 }
@@ -126,6 +146,18 @@ pub struct DeCheckpoint {
     pending: Vec<PendingTrial>,
     best: Option<BestSolution>,
     termination: Option<TerminationReason>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    polish: Option<DePolishState>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    last_polish_gen: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    last_polish_unit: Vec<f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    last_polish_val: Option<f64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    stagnant_gens: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    prev_gen_best: Option<f64>,
 }
 
 /// Adaptive Differential Evolution optimizer (`DE/best/1/bin`, `SHADE`, `L-SHADE`)
@@ -153,6 +185,12 @@ pub struct DifferentialEvolution {
     pending: Vec<PendingTrial>,
     best: Option<BestSolution>,
     termination: Option<TerminationReason>,
+    polish: Option<DePolishState>,
+    last_polish_gen: usize,
+    last_polish_unit: Vec<f64>,
+    last_polish_val: Option<f64>,
+    stagnant_gens: usize,
+    prev_gen_best: Option<f64>,
 }
 
 impl DifferentialEvolution {
@@ -242,6 +280,12 @@ impl DifferentialEvolution {
             pending: Vec::new(),
             best: None,
             termination: None,
+            polish: None,
+            last_polish_gen: 0,
+            last_polish_unit: Vec::new(),
+            last_polish_val: None,
+            stagnant_gens: 0,
+            prev_gen_best: None,
         })
     }
 
@@ -310,8 +354,69 @@ impl DifferentialEvolution {
     fn mutate_trial(&mut self, parent_idx: usize, sorted_idx: &[usize]) -> (Vec<f64>, f64, f64) {
         let np = self.population.len();
         let d = self.space.dim();
+        let worst_idx = sorted_idx[np - 1];
+        let second_worst_idx = sorted_idx[np - 2];
+
+        // Periodically in SHADE/L-SHADE (after initial exploration warmup), let
+        // the two worst slots probe elite-consensus recombinations of the top
+        // quartile: an outlier-robust coordinate median and a rotationally
+        // invariant log-weighted centroid (<= 1% of trials, preserving diversity).
+        let consensus_period = 4usize;
+        let warmup = d.max(12);
+
+        if matches!(
+            self.options.strategy,
+            DeStrategy::Shade | DeStrategy::LShade
+        ) && (parent_idx == worst_idx || parent_idx == second_worst_idx)
+            && self.iterations >= warmup
+            && self.iterations.is_multiple_of(consensus_period)
+            && np >= 8
+        {
+            let k = (np / 4).clamp(4, np);
+            let mut trial = vec![0.0_f64; d];
+
+            if parent_idx == worst_idx {
+                let mut col = Vec::with_capacity(k);
+
+                for j in 0..d {
+                    col.clear();
+
+                    for &idx in &sorted_idx[..k] {
+                        col.push(self.population[idx].unit[j]);
+                    }
+
+                    col.sort_by(f64::total_cmp);
+                    trial[j] = if k.is_multiple_of(2) {
+                        0.5 * (col[k / 2 - 1] + col[k / 2])
+                    } else {
+                        col[k / 2]
+                    };
+                }
+            } else {
+                let mut w_sum = 0.0_f64;
+
+                for (rank, &idx) in sorted_idx[..k].iter().enumerate() {
+                    let w = ((k - rank) as f64).ln() + 1.0;
+                    w_sum += w;
+
+                    for j in 0..d {
+                        trial[j] += w * self.population[idx].unit[j];
+                    }
+                }
+
+                let inv_w = 1.0 / w_sum;
+
+                for v in &mut trial {
+                    *v = (*v * inv_w).clamp(0.0, 1.0);
+                }
+            }
+
+            return (trial, 0.0, 0.0);
+        }
+
         let (f, cr) = self.sample_f_cr();
 
+        // Revert r1 to uniform while inspecting population geometry on seed 42
         let mut r1 = self.rng.next_usize(np);
 
         while r1 == parent_idx && np > 1 {
@@ -330,7 +435,16 @@ impl DifferentialEvolution {
             r3 = self.rng.next_usize(np);
         }
 
-        let p_count = ((self.options.p_best_fraction * (np as f64)).ceil() as usize).clamp(2, np);
+        let p_min = (2.0 / (np as f64)).min(self.options.p_best_fraction);
+        let p_frac = if matches!(
+            self.options.strategy,
+            DeStrategy::Shade | DeStrategy::LShade
+        ) {
+            p_min + self.rng.next_f64() * (self.options.p_best_fraction - p_min).max(0.0)
+        } else {
+            self.options.p_best_fraction
+        };
+        let p_count = ((p_frac * (np as f64)).ceil() as usize).clamp(2, np);
         let pbest_idx = sorted_idx[self.rng.next_usize(p_count)];
         let best_idx = sorted_idx[0];
 
@@ -400,8 +514,7 @@ impl DifferentialEvolution {
             if total_df > 0.0 {
                 let mut num_f = 0.0;
                 let mut den_f = 0.0;
-                let mut num_cr = 0.0;
-                let mut den_cr = 0.0;
+                let mut mean_cr = 0.0;
                 let mut max_cr = 0.0_f64;
 
                 for ((&fk, &crk), &dfk) in self
@@ -413,8 +526,7 @@ impl DifferentialEvolution {
                     let wk = dfk / total_df;
                     num_f += wk * fk * fk;
                     den_f += wk * fk;
-                    num_cr += wk * crk * crk;
-                    den_cr += wk * crk;
+                    mean_cr += wk * crk;
                     max_cr = max_cr.max(crk);
                 }
 
@@ -422,10 +534,10 @@ impl DifferentialEvolution {
                     self.mem_f[self.mem_cursor] = (num_f / den_f).clamp(0.05, 1.0);
                 }
 
-                self.mem_cr[self.mem_cursor] = if max_cr == 0.0 || den_cr == 0.0 {
+                self.mem_cr[self.mem_cursor] = if max_cr == 0.0 {
                     -1.0
                 } else {
-                    (num_cr / den_cr).clamp(0.0, 1.0)
+                    mean_cr.clamp(0.0, 1.0)
                 };
                 self.mem_cursor = (self.mem_cursor + 1) % self.mem_f.len();
             }
@@ -481,6 +593,112 @@ impl DifferentialEvolution {
                 }
             }
         }
+
+        // Trigger automatic ask-tell local L-BFGS-B polish once elite diversity
+        // collapses into a local basin or prolonged stagnation occurs.
+        if self.termination.is_none()
+            && self.options.auto_polish
+            && !self.space.has_discrete()
+            && self.polish.is_none()
+            && self.population.len() >= 4
+        {
+            self.maybe_start_polish();
+        }
+    }
+
+    fn maybe_start_polish(&mut self) {
+        let sorted = self.sorted_pop_indices();
+        let best_ind = &self.population[sorted[0]];
+
+        if !best_ind.feasible || !best_ind.value.is_finite() {
+            return;
+        }
+
+        let improved_gen = self
+            .prev_gen_best
+            .is_none_or(|prev| best_ind.value < prev - 1e-9 * (1.0 + prev.abs()));
+
+        if improved_gen {
+            self.stagnant_gens = 0;
+            self.prev_gen_best = Some(best_ind.value);
+        } else {
+            self.stagnant_gens += 1;
+        }
+
+        let dim = self.space.dim();
+        let min_warmup = dim.max(12);
+
+        if self.iterations < min_warmup {
+            return;
+        }
+
+        // Compute RMS unit-space spread of the top-quartile elites around the
+        // best incumbent so local polishing fires promptly once the elite front
+        // contracts into a single basin without waiting for the population tail.
+        let k = (sorted.len() / 4).max(4).min(sorted.len());
+        let mut sq_sum = 0.0_f64;
+        let mut feas_k = 0_usize;
+
+        for &idx in &sorted[..k] {
+            let ind = &self.population[idx];
+
+            if !ind.feasible {
+                continue;
+            }
+
+            feas_k += 1;
+
+            for j in 0..dim {
+                let d = ind.unit[j] - best_ind.unit[j];
+                sq_sum += d * d;
+            }
+        }
+
+        if feas_k < 4 {
+            return;
+        }
+
+        let elite_rms = (sq_sum / ((feas_k * dim) as f64)).sqrt();
+        let stagnant_limit = (2 * dim).max(15);
+        let collapsed = elite_rms <= 0.055;
+        let stagnated = self.stagnant_gens >= stagnant_limit && elite_rms <= 0.14;
+
+        if !collapsed && !stagnated {
+            return;
+        }
+
+        // Avoid re-polishing the same basin; allow a quick follow-up if DE
+        // hops into a genuinely new, strictly better basin.
+        if !self.last_polish_unit.is_empty() {
+            let moved = best_ind
+                .unit
+                .iter()
+                .zip(&self.last_polish_unit)
+                .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+            let improved = self
+                .last_polish_val
+                .is_none_or(|lv| best_ind.value < lv - 1e-8 * (1.0 + lv.abs()));
+            let new_basin = moved > 0.02 && improved;
+            let cooldown = if new_basin { 5 } else { (2 * dim).max(16) };
+
+            if self.iterations < self.last_polish_gen + cooldown {
+                return;
+            }
+
+            if moved <= 1e-3 && !improved {
+                return;
+            }
+        }
+
+        self.last_polish_gen = self.iterations;
+        self.last_polish_unit = best_ind.unit.clone();
+        self.last_polish_val = Some(best_ind.value);
+        self.stagnant_gens = 0;
+        self.polish = Some(DePolishState::new(
+            best_ind.unit.clone(),
+            best_ind.value,
+            24,
+        ));
     }
 
     fn update_best(&mut self, ind: &DeIndividual) {
@@ -527,6 +745,40 @@ impl AskTellSolver for DifferentialEvolution {
 
         let mut out = Vec::with_capacity(batch_size);
 
+        // Phase 0: Active automatic local polish episode (central-FD L-BFGS-B).
+        if let Some(ref mut polish) = self.polish {
+            if polish.is_finished() {
+                self.polish = None;
+            } else {
+                let probes = polish.ask(batch_size);
+
+                if !probes.is_empty() {
+                    for (unit, kind) in probes {
+                        let point = self.space.decode(&unit)?;
+                        let id = self.next_id;
+                        self.next_id += 1;
+
+                        let cand = Candidate {
+                            id,
+                            unit_point: unit,
+                            point,
+                            fidelity: 0,
+                        };
+
+                        self.pending.push(PendingTrial {
+                            cand: cand.clone(),
+                            origin: TrialOrigin::Polish(kind),
+                            f_used: self.options.f_scale,
+                            cr_used: self.options.cr,
+                        });
+                        out.push(cand);
+                    }
+
+                    return Ok(out);
+                }
+            }
+        }
+
         // Phase 1: Drain initial Sobol/LHS population queue.
         while out.len() < batch_size && !self.init_queue.is_empty() {
             let unit = self.init_queue.remove(0);
@@ -543,7 +795,7 @@ impl AskTellSolver for DifferentialEvolution {
 
             self.pending.push(PendingTrial {
                 cand: cand.clone(),
-                parent_idx: None,
+                origin: TrialOrigin::Init,
                 f_used: self.options.f_scale,
                 cr_used: self.options.cr,
             });
@@ -575,7 +827,7 @@ impl AskTellSolver for DifferentialEvolution {
 
             self.pending.push(PendingTrial {
                 cand: cand.clone(),
-                parent_idx: Some(parent_idx),
+                origin: TrialOrigin::Mutated { parent_idx },
                 f_used,
                 cr_used,
             });
@@ -618,11 +870,33 @@ impl AskTellSolver for DifferentialEvolution {
 
             self.update_best(&child);
 
-            match trial.parent_idx {
-                None => {
+            match trial.origin {
+                TrialOrigin::Init => {
                     self.population.push(child);
                 }
-                Some(p_idx) if p_idx < self.population.len() => {
+                TrialOrigin::Polish(kind) => {
+                    if !self.population.is_empty() {
+                        let best_i = self.best_pop_index();
+
+                        if is_better_individual(&child, &self.population[best_i]) {
+                            self.population[best_i] = child.clone();
+                        }
+                    }
+
+                    if let Some(ref mut polish) = self.polish {
+                        polish.tell_one(kind, &child.unit, child.value, child.feasible);
+
+                        if polish.is_finished() {
+                            if let Some(ref b) = self.best {
+                                self.last_polish_unit = b.unit_point.clone();
+                                self.last_polish_val = Some(b.scalar_value());
+                            }
+
+                            self.polish = None;
+                        }
+                    }
+                }
+                TrialOrigin::Mutated { parent_idx: p_idx } if p_idx < self.population.len() => {
                     completed_trials += 1;
                     let parent = &self.population[p_idx];
 
@@ -635,7 +909,7 @@ impl AskTellSolver for DifferentialEvolution {
                             0.0
                         };
 
-                        if df > 0.0 {
+                        if df > 0.0 && trial.f_used > 0.0 {
                             self.gen_success_f.push(trial.f_used);
                             self.gen_success_cr.push(trial.cr_used);
                             self.gen_success_df.push(df);
@@ -663,7 +937,7 @@ impl AskTellSolver for DifferentialEvolution {
                         self.population[p_idx] = child;
                     }
                 }
-                Some(_) => {}
+                TrialOrigin::Mutated { .. } => {}
             }
         }
 
@@ -718,6 +992,12 @@ impl AskTellSolver for DifferentialEvolution {
             pending: self.pending.clone(),
             best: self.best.clone(),
             termination: self.termination,
+            polish: self.polish.clone(),
+            last_polish_gen: self.last_polish_gen,
+            last_polish_unit: self.last_polish_unit.clone(),
+            last_polish_val: self.last_polish_val,
+            stagnant_gens: self.stagnant_gens,
+            prev_gen_best: self.prev_gen_best,
         }
     }
 
@@ -752,6 +1032,12 @@ impl AskTellSolver for DifferentialEvolution {
             pending: cp.pending,
             best: cp.best,
             termination: cp.termination,
+            polish: cp.polish,
+            last_polish_gen: cp.last_polish_gen,
+            last_polish_unit: cp.last_polish_unit,
+            last_polish_val: cp.last_polish_val,
+            stagnant_gens: cp.stagnant_gens,
+            prev_gen_best: cp.prev_gen_best,
         })
     }
 }
@@ -768,5 +1054,252 @@ fn cmp_individual(a: &DeIndividual, b: &DeIndividual) -> core::cmp::Ordering {
         (false, true) => core::cmp::Ordering::Greater,
         (false, false) => a.violation.total_cmp(&b.violation),
         (true, true) => a.value.total_cmp(&b.value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minimancer_core::VariableSpec;
+
+    fn rastrigin_10d_shift() -> [f64; 10] {
+        let mut s = [0.0_f64; 10];
+
+        for (i, slot) in s.iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            *slot = 0.73 * sign * (1.0 + 0.12 * (i as f64));
+        }
+
+        s
+    }
+
+    fn eval_shifted_rastrigin_10d(x: &[f64], shift: &[f64; 10]) -> f64 {
+        let mut sum = 100.0;
+
+        for i in 0..10 {
+            let z = x[i] - shift[i];
+            sum += z * z - 10.0 * (core::f64::consts::TAU * z).cos();
+        }
+
+        sum
+    }
+
+    #[test]
+    fn shade_auto_polish_accelerates_10d_rastrigin_to_machine_precision() {
+        let shift = rastrigin_10d_shift();
+        let vars = vec![VariableSpec::continuous(-5.12, 5.12); 10];
+        let space = DesignSpace::new(vars).unwrap();
+
+        let run = |auto_polish: bool| -> (f64, usize) {
+            let mut de = DifferentialEvolution::new(
+                space.clone(),
+                DeOptions {
+                    strategy: DeStrategy::Shade,
+                    population_size: 60,
+                    seed: 42,
+                    auto_polish,
+                    ..DeOptions::default()
+                },
+            )
+            .unwrap();
+
+            let mut best_val = f64::INFINITY;
+
+            while de.evaluations() < 30_000 && best_val > 1e-6 {
+                let cands = de.ask(60).unwrap();
+                let evals: Vec<TrialEvaluation> = cands
+                    .into_iter()
+                    .map(|c| {
+                        let v = eval_shifted_rastrigin_10d(&c.point, &shift);
+                        best_val = best_val.min(v);
+                        TrialEvaluation::scalar(c.id, v)
+                    })
+                    .collect();
+
+                de.tell(&evals).unwrap();
+            }
+
+            let final_best = de.best().map_or(best_val, |b| b.scalar_value());
+            (final_best, de.evaluations())
+        };
+
+        let (f_no_polish, evals_no_polish) = run(false);
+        let (f_polish, evals_polish) = run(true);
+
+        assert!(f_no_polish <= 1e-6);
+        assert!(
+            f_polish <= 1e-12,
+            "SHADE auto_polish should reach <= 1e-12, got {f_polish:.3e}"
+        );
+        assert!(
+            evals_polish <= 9_000 && evals_polish * 10 < evals_no_polish * 6,
+            "expected substantial eval drop with auto_polish (got {evals_polish} vs {evals_no_polish})"
+        );
+    }
+
+    #[test]
+    fn shade_auto_polish_respects_bounds_and_handles_nonsmooth_objective() {
+        // 1. Boundary-constrained optimum at the lower corner [-2, -2, -2, -2].
+        let space = DesignSpace::box_bounds(&[-2.0; 4], &[2.0; 4]).unwrap();
+        let mut de_box = DifferentialEvolution::new(
+            space.clone(),
+            DeOptions {
+                strategy: DeStrategy::Shade,
+                population_size: 32,
+                seed: 7,
+                ..DeOptions::default()
+            },
+        )
+        .unwrap();
+
+        while de_box.evaluations() < 4_000 {
+            let cands = de_box.ask(32).unwrap();
+            let evals: Vec<TrialEvaluation> = cands
+                .into_iter()
+                .map(|c| {
+                    let v: f64 = c.point.iter().map(|&x| (x + 2.5).powi(2)).sum();
+                    TrialEvaluation::scalar(c.id, v)
+                })
+                .collect();
+
+            de_box.tell(&evals).unwrap();
+        }
+
+        let best_box = de_box.best().unwrap();
+
+        for &xi in &best_box.point {
+            assert!((-2.0..=2.0).contains(&xi), "bound violated: {xi}");
+            assert!((xi + 2.0).abs() < 1e-9, "expected corner -2.0, got {xi}");
+        }
+
+        // 2. Non-smooth L1 kink at x = [0.3, -0.4, 0.5, -0.2] — polish must
+        // fall back cleanly without stalling DE.
+        let target = [0.3_f64, -0.4, 0.5, -0.2];
+        let mut de_l1 = DifferentialEvolution::new(
+            space,
+            DeOptions {
+                strategy: DeStrategy::Shade,
+                population_size: 32,
+                seed: 19,
+                ..DeOptions::default()
+            },
+        )
+        .unwrap();
+
+        while de_l1.evaluations() < 6_000 {
+            let cands = de_l1.ask(32).unwrap();
+            let evals: Vec<TrialEvaluation> = cands
+                .into_iter()
+                .map(|c| {
+                    let v: f64 = c
+                        .point
+                        .iter()
+                        .zip(&target)
+                        .map(|(&x, &t)| (x - t).abs())
+                        .sum();
+                    TrialEvaluation::scalar(c.id, v)
+                })
+                .collect();
+
+            de_l1.tell(&evals).unwrap();
+        }
+
+        let best_l1 = de_l1.best().unwrap();
+        assert!(
+            best_l1.scalar_value() < 1e-4,
+            "non-smooth L1 failed: {}",
+            best_l1.scalar_value()
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn shade_mid_polish_checkpoint_roundtrip_is_deterministic() {
+        let space = DesignSpace::box_bounds(&[-5.0; 4], &[5.0; 4]).unwrap();
+        let eval_sphere = |x: &[f64]| -> f64 {
+            x.iter()
+                .enumerate()
+                .map(|(i, &v)| (v - 0.35 * (i as f64 + 1.0)).powi(2))
+                .sum()
+        };
+
+        let mut de = DifferentialEvolution::new(
+            space,
+            DeOptions {
+                strategy: DeStrategy::Shade,
+                population_size: 24,
+                seed: 55,
+                ..DeOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Advance until an automatic local polish episode becomes active.
+        let mut entered_polish = false;
+
+        for _ in 0..80 {
+            if de.polish.is_some() {
+                entered_polish = true;
+                break;
+            }
+
+            let cands = de.ask(24).unwrap();
+            let evals: Vec<TrialEvaluation> = cands
+                .into_iter()
+                .map(|c| TrialEvaluation::scalar(c.id, eval_sphere(&c.point)))
+                .collect();
+
+            de.tell(&evals).unwrap();
+        }
+
+        assert!(
+            entered_polish,
+            "expected auto_polish to activate on 4D sphere"
+        );
+
+        // Partially advance the polish episode, then serialize & resume mid-polish.
+        let first_half = de.ask(4).unwrap();
+        let evals_half: Vec<TrialEvaluation> = first_half
+            .into_iter()
+            .map(|c| TrialEvaluation::scalar(c.id, eval_sphere(&c.point)))
+            .collect();
+        de.tell(&evals_half).unwrap();
+
+        let json = serde_json::to_string(&de.checkpoint()).unwrap();
+        let mut resumed =
+            DifferentialEvolution::from_checkpoint(serde_json::from_str(&json).unwrap()).unwrap();
+
+        for _ in 0..8 {
+            let b1 = de.ask(4).unwrap();
+            let b2 = resumed.ask(4).unwrap();
+
+            assert_eq!(b1.len(), b2.len());
+
+            for (a, b) in b1.iter().zip(&b2) {
+                assert_eq!(a.id, b.id);
+
+                for (&x, &y) in a.point.iter().zip(&b.point) {
+                    assert!((x - y).abs() <= 4.0 * f64::EPSILON);
+                }
+            }
+
+            let e1: Vec<TrialEvaluation> = b1
+                .into_iter()
+                .map(|c| TrialEvaluation::scalar(c.id, eval_sphere(&c.point)))
+                .collect();
+            let e2: Vec<TrialEvaluation> = b2
+                .into_iter()
+                .map(|c| TrialEvaluation::scalar(c.id, eval_sphere(&c.point)))
+                .collect();
+
+            de.tell(&e1).unwrap();
+            resumed.tell(&e2).unwrap();
+        }
+
+        let b1 = de.best().unwrap();
+        let b2 = resumed.best().unwrap();
+
+        assert!(b1.scalar_value() < 1e-12);
+        assert!((b1.scalar_value() - b2.scalar_value()).abs() <= 1e-14);
     }
 }

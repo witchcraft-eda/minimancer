@@ -235,7 +235,6 @@ impl SparseKktWorkspace {
     /// # Errors
     ///
     /// Returns [`Error::LinearAlgebra`] if factorization fails or slices mismatch.
-    #[allow(clippy::too_many_arguments)]
     pub fn stamp_and_factor(
         &mut self,
         hess_vals: &[f64],
@@ -343,6 +342,17 @@ impl SparseKktWorkspace {
 #[derive(Clone, Debug, Default)]
 pub struct SparseKktWorkspace;
 
+/// Borrowed sparse KKT matrix blocks and diagonal barrier shifts.
+#[derive(Clone, Copy)]
+pub(super) struct KktSystemData<'a> {
+    pub(super) hess_pat: &'a [SparseEntry],
+    pub(super) hess_vals: &'a [f64],
+    pub(super) jac_pat: &'a [SparseEntry],
+    pub(super) jac_vals: &'a [f64],
+    pub(super) primal_diag: &'a [f64],
+    pub(super) dual_diag: &'a [f64],
+}
+
 /// Dense Bunch–Kaufman KKT backend (pure `#![no_std] + alloc`, used for small
 /// problems and `wasm32` / non-`sparse` builds).
 pub(super) struct DenseKktBackend {
@@ -374,18 +384,20 @@ impl DenseKktBackend {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stamp_and_factor_sparse(
         &mut self,
-        hess_pattern: &[SparseEntry],
-        hess_vals: &[f64],
-        jac_pattern: &[SparseEntry],
-        jac_vals: &[f64],
-        primal_diag: &[f64],
-        dual_diag: &[f64],
+        sys: KktSystemData<'_>,
         delta_w: f64,
         delta_c: f64,
     ) -> Result<(usize, usize, usize)> {
+        let KktSystemData {
+            hess_pat: hess_pattern,
+            hess_vals,
+            jac_pat: jac_pattern,
+            jac_vals,
+            primal_diag,
+            dual_diag,
+        } = sys;
         let d = self.kkt_dim;
 
         for r in 0..d {
@@ -486,41 +498,23 @@ impl KktEngine {
         Ok(Self::Dense(Box::new(DenseKktBackend::new(n, m_h, m_g))))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn stamp_and_factor(
         &mut self,
-        hess_pattern: &[SparseEntry],
-        hess_vals: &[f64],
-        jac_pattern: &[SparseEntry],
-        jac_vals: &[f64],
-        primal_diag: &[f64],
-        dual_diag: &[f64],
+        sys: KktSystemData<'_>,
         delta_w: f64,
         delta_c: f64,
     ) -> Result<(usize, usize, usize)> {
         match self {
-            Self::Dense(d) => d.stamp_and_factor_sparse(
-                hess_pattern,
-                hess_vals,
-                jac_pattern,
-                jac_vals,
-                primal_diag,
-                dual_diag,
+            Self::Dense(d) => d.stamp_and_factor_sparse(sys, delta_w, delta_c),
+            #[cfg(feature = "sparse")]
+            Self::Sparse(s) => s.stamp_and_factor(
+                sys.hess_vals,
+                sys.jac_vals,
+                sys.primal_diag,
+                sys.dual_diag,
                 delta_w,
                 delta_c,
             ),
-            #[cfg(feature = "sparse")]
-            Self::Sparse(s) => {
-                let _ = (hess_pattern, jac_pattern);
-                s.stamp_and_factor(
-                    hess_vals,
-                    jac_vals,
-                    primal_diag,
-                    dual_diag,
-                    delta_w,
-                    delta_c,
-                )
-            }
         }
     }
 
@@ -533,32 +527,19 @@ impl KktEngine {
     }
 }
 
-/// Filter entry `(theta, phi_mu)` for Wächter–Biegler filter line search.
-#[allow(clippy::too_many_arguments)]
+/// Factor the KKT system with Wächter–Biegler Algorithm IC primal/dual inertia correction.
 pub(super) fn factor_with_inertia_correction(
     engine: &mut KktEngine,
-    n: usize,
-    m: usize,
+    dims: (usize, usize),
     mu: f64,
     last_delta_w: f64,
-    hess_pat: &[SparseEntry],
-    hess_vals: &[f64],
-    jac_pat: &[SparseEntry],
-    jac_vals: &[f64],
-    primal_diag: &[f64],
-    dual_diag: &[f64],
+    sys: KktSystemData<'_>,
 ) -> Result<(f64, f64)> {
+    let (n, m) = dims;
+
     // 1. Try unregularized KKT first.
-    if let Ok((n_pos, n_neg, n_zero)) = engine.stamp_and_factor(
-        hess_pat,
-        hess_vals,
-        jac_pat,
-        jac_vals,
-        primal_diag,
-        dual_diag,
-        0.0,
-        0.0,
-    ) && n_pos == n
+    if let Ok((n_pos, n_neg, n_zero)) = engine.stamp_and_factor(sys, 0.0, 0.0)
+        && n_pos == n
         && n_neg == m
         && n_zero == 0
     {
@@ -574,16 +555,7 @@ pub(super) fn factor_with_inertia_correction(
     };
 
     for attempt in 0..24 {
-        if let Ok((n_pos, n_neg, n_zero)) = engine.stamp_and_factor(
-            hess_pat,
-            hess_vals,
-            jac_pat,
-            jac_vals,
-            primal_diag,
-            dual_diag,
-            delta_w,
-            delta_c,
-        ) {
+        if let Ok((n_pos, n_neg, n_zero)) = engine.stamp_and_factor(sys, delta_w, delta_c) {
             if n_pos == n && n_neg == m && n_zero == 0 {
                 return Ok((delta_w, delta_c));
             }
@@ -607,16 +579,7 @@ pub(super) fn factor_with_inertia_correction(
     }
 
     // Final strongly regularized fallback.
-    let _ = engine.stamp_and_factor(
-        hess_pat,
-        hess_vals,
-        jac_pat,
-        jac_vals,
-        primal_diag,
-        dual_diag,
-        1e6,
-        1e-6,
-    )?;
+    let _ = engine.stamp_and_factor(sys, 1e6, 1e-6)?;
 
     Ok((1e6, 1e-6))
 }

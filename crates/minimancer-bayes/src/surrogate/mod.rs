@@ -428,6 +428,17 @@ pub struct IncrementalGp {
     chol: IncrementalCholesky,
 }
 
+pub(crate) struct FactoredGpParts {
+    pub(crate) dim: usize,
+    pub(crate) kernel: GpKernel,
+    pub(crate) noise_variance: f64,
+    pub(crate) prior_mean: f64,
+    pub(crate) points: Vec<f64>,
+    pub(crate) centered_y: Vec<f64>,
+    pub(crate) alpha: Vec<f64>,
+    pub(crate) chol: IncrementalCholesky,
+}
+
 impl IncrementalGp {
     /// Fit a new [`IncrementalGp`] with fixed hyperparameters, reserving capacity for
     /// future $O(N^2)$ incremental appends.
@@ -562,17 +573,17 @@ impl IncrementalGp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_factored(
-        dim: usize,
-        kernel: GpKernel,
-        noise_variance: f64,
-        prior_mean: f64,
-        points: Vec<f64>,
-        centered_y: Vec<f64>,
-        alpha: Vec<f64>,
-        chol: IncrementalCholesky,
-    ) -> Self {
+    pub(crate) fn from_factored(parts: FactoredGpParts) -> Self {
+        let FactoredGpParts {
+            dim,
+            kernel,
+            noise_variance,
+            prior_mean,
+            points,
+            centered_y,
+            alpha,
+            chol,
+        } = parts;
         let family = KernelFamily::from_kernel(&kernel);
         let variance = kernel.variance();
         let inv_l2 = precompute_inv_l2(&kernel, dim);

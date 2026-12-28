@@ -316,8 +316,10 @@ impl CertifiedGlobalMinimizer {
         run_bnb_parallel::<D, ORD, _, _, _>(
             domain,
             self.options,
-            scheduler,
-            priority,
+            ParallelWaveCtx {
+                scheduler,
+                priority,
+            },
             budget,
             stop,
             &f_tm,
@@ -356,8 +358,10 @@ impl CertifiedGlobalMinimizer {
         run_bnb_parallel::<D, ORD, _, _, _>(
             domain,
             self.options,
-            scheduler,
-            priority,
+            ParallelWaveCtx {
+                scheduler,
+                priority,
+            },
             budget,
             stop,
             &f_tm,
@@ -705,17 +709,36 @@ fn effective_box_cap(options: CertifiedGlobalOptions, budget: EvalBudget) -> usi
         .map_or(options.max_boxes, |lim| options.max_boxes.min(lim))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_certified<const D: usize>(
-    mut heap: BinaryHeap<QueueNode<D>>,
-    mut finished: Vec<QueueNode<D>>,
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy)]
+struct ParallelWaveCtx<'a> {
+    scheduler: &'a cauldrun_scheduler::WorkScheduler,
+    priority: cauldrun_core::JobPriority,
+}
+
+#[derive(Clone, Copy)]
+struct BnbSummary<const D: usize> {
     best_upper: f64,
     witness_point: [f64; D],
     boxes_evaluated: usize,
     boxes_pruned: usize,
-    options: CertifiedGlobalOptions,
     termination: TerminationReason,
+}
+
+fn finalize_certified<const D: usize>(
+    mut heap: BinaryHeap<QueueNode<D>>,
+    mut finished: Vec<QueueNode<D>>,
+    summary: BnbSummary<D>,
+    options: CertifiedGlobalOptions,
 ) -> Result<CertifiedOptimum<D>> {
+    let BnbSummary {
+        best_upper,
+        witness_point,
+        boxes_evaluated,
+        boxes_pruned,
+        termination,
+    } = summary;
+
     while let Some(item) = heap.pop() {
         if item.lower_bound <= best_upper {
             finished.push(item);
@@ -927,22 +950,22 @@ where
     finalize_certified(
         heap,
         finished,
-        best_upper,
-        witness_point,
-        boxes_evaluated,
-        boxes_pruned,
+        BnbSummary {
+            best_upper,
+            witness_point,
+            boxes_evaluated,
+            boxes_pruned,
+            termination,
+        },
         options,
-        termination,
     )
 }
 
 #[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)]
 fn run_bnb_parallel<const D: usize, const ORD: usize, F, P, S>(
     domain: [Interval<f64>; D],
     options: CertifiedGlobalOptions,
-    scheduler: &cauldrun_scheduler::WorkScheduler,
-    priority: cauldrun_core::JobPriority,
+    wave_ctx: ParallelWaveCtx<'_>,
     budget: EvalBudget,
     stop: &S,
     f_tm: &F,
@@ -956,6 +979,11 @@ where
     P: Fn(&[Interval<f64>; D], [Interval<f64>; D]) -> Option<[Interval<f64>; D]> + Sync,
     S: StopSignal + Sync + ?Sized,
 {
+    let ParallelWaveCtx {
+        scheduler,
+        priority,
+    } = wave_ctx;
+
     validate_domain(&domain)?;
     options.validate()?;
 
@@ -1136,12 +1164,14 @@ where
     finalize_certified(
         heap,
         finished,
-        best_upper,
-        witness_point,
-        boxes_evaluated,
-        boxes_pruned,
+        BnbSummary {
+            best_upper,
+            witness_point,
+            boxes_evaluated,
+            boxes_pruned,
+            termination,
+        },
         options,
-        termination,
     )
 }
 

@@ -285,8 +285,7 @@ impl LbfgsB {
             b.project_into(&mut ws.x);
         }
 
-        let mut evaluations = 0usize;
-        let mut gradient_evaluations = 0usize;
+        let mut counts = EvalCounts::default();
 
         let mut fx = eval_value_and_grad(
             problem,
@@ -295,8 +294,7 @@ impl LbfgsB {
             self.options.fd_step,
             &mut ws.fd_work,
             &mut ws.g,
-            &mut evaluations,
-            &mut gradient_evaluations,
+            &mut counts,
         )?;
 
         let mut grad_norm = projected_grad_inf_norm(&ws.x, &ws.g, bounds);
@@ -305,8 +303,8 @@ impl LbfgsB {
             return Ok(LbfgsBStepSummary {
                 value: fx,
                 grad_norm,
-                evaluations,
-                gradient_evaluations,
+                evaluations: counts.evaluations,
+                gradient_evaluations: counts.gradient_evaluations,
                 iterations: 0,
                 termination: TerminationReason::GradientTolerance,
             });
@@ -326,7 +324,9 @@ impl LbfgsB {
                 break;
             }
 
-            if self.options.max_evaluations > 0 && evaluations >= self.options.max_evaluations {
+            if self.options.max_evaluations > 0
+                && counts.evaluations >= self.options.max_evaluations
+            {
                 termination = TerminationReason::BudgetExhausted;
                 break;
             }
@@ -400,13 +400,14 @@ impl LbfgsB {
                 problem,
                 bounds,
                 self.options,
-                fx,
-                dg0,
-                alpha_init,
-                alpha_max,
+                LineSearchInit {
+                    f0: fx,
+                    dg0,
+                    alpha_init,
+                    alpha_max,
+                },
                 ws,
-                &mut evaluations,
-                &mut gradient_evaluations,
+                &mut counts,
             )?;
 
             let Some((alpha, f_new)) = ls_res else {
@@ -472,15 +473,35 @@ impl LbfgsB {
         Ok(LbfgsBStepSummary {
             value: fx,
             grad_norm,
-            evaluations,
-            gradient_evaluations,
+            evaluations: counts.evaluations,
+            gradient_evaluations: counts.gradient_evaluations,
             iterations,
             termination,
         })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, Default)]
+struct EvalCounts {
+    evaluations: usize,
+    gradient_evaluations: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LineSearchInit {
+    f0: f64,
+    dg0: f64,
+    alpha_init: f64,
+    alpha_max: f64,
+}
+
+#[derive(Clone, Copy)]
+struct BracketPoint {
+    alpha: f64,
+    f: f64,
+    dg: f64,
+}
+
 fn eval_value_and_grad<P: Objective + ?Sized>(
     problem: &P,
     x: &[f64],
@@ -488,17 +509,16 @@ fn eval_value_and_grad<P: Objective + ?Sized>(
     fd_step: Option<f64>,
     fd_work: &mut [f64],
     grad_out: &mut [f64],
-    evaluations: &mut usize,
-    gradient_evaluations: &mut usize,
+    counts: &mut EvalCounts,
 ) -> Result<f64> {
     if problem.has_gradient() {
         let fx = problem.eval_with_grad(x, grad_out)?;
-        *evaluations += 1;
-        *gradient_evaluations += 1;
+        counts.evaluations += 1;
+        counts.gradient_evaluations += 1;
         Ok(fx)
     } else {
         let fx = problem.eval(x)?;
-        *evaluations += 1;
+        counts.evaluations += 1;
         let fd_evals = central_diff_grad_with_f0_into(
             problem,
             x,
@@ -508,8 +528,8 @@ fn eval_value_and_grad<P: Objective + ?Sized>(
             fd_work,
             grad_out,
         )?;
-        *evaluations += fd_evals;
-        *gradient_evaluations += 1;
+        counts.evaluations += fd_evals;
+        counts.gradient_evaluations += 1;
         Ok(fx)
     }
 }
@@ -602,19 +622,20 @@ pub(super) fn two_loop_direction(n: usize, cur_m: usize, theta: f64, ws: &mut Lb
 
 /// Nocedal–Wright strong Wolfe line search with zoom, cached `(x_lo, g_lo)`,
 /// and box-bound ceiling `alpha_max` (zero redundant fallback evaluations!).
-#[allow(clippy::too_many_arguments)]
 fn strong_wolfe_line_search<P: Objective + ?Sized>(
     problem: &P,
     bounds: Option<&Bounds>,
     opts: LbfgsBOptions,
-    f0: f64,
-    dg0: f64,
-    alpha_init: f64,
-    alpha_max: f64,
+    init: LineSearchInit,
     ws: &mut LbfgsBWorkspace,
-    evaluations: &mut usize,
-    gradient_evaluations: &mut usize,
+    counts: &mut EvalCounts,
 ) -> Result<Option<(f64, f64)>> {
+    let LineSearchInit {
+        f0,
+        dg0,
+        alpha_init,
+        alpha_max,
+    } = init;
     let n = ws.dim;
     let c1 = opts.c1;
     let c2 = opts.c2;
@@ -647,8 +668,7 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
             opts.fd_step,
             &mut ws.fd_work,
             &mut ws.g_trial,
-            evaluations,
-            gradient_evaluations,
+            counts,
         );
         ls_evals += 1;
 
@@ -676,18 +696,20 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
                 problem,
                 bounds,
                 opts,
-                f0,
-                dg0,
-                alpha_prev,
-                f_prev,
-                dg_prev,
-                alpha,
-                f_cur,
-                dg_cur,
-                max_evals.saturating_sub(ls_evals),
-                ws,
-                evaluations,
-                gradient_evaluations,
+                (f0, dg0),
+                (
+                    BracketPoint {
+                        alpha: alpha_prev,
+                        f: f_prev,
+                        dg: dg_prev,
+                    },
+                    BracketPoint {
+                        alpha,
+                        f: f_cur,
+                        dg: dg_cur,
+                    },
+                ),
+                (max_evals.saturating_sub(ls_evals), ws, counts),
             );
         }
 
@@ -704,18 +726,20 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
                 problem,
                 bounds,
                 opts,
-                f0,
-                dg0,
-                alpha,
-                f_cur,
-                dg_cur,
-                alpha_prev,
-                f_prev,
-                dg_prev,
-                max_evals.saturating_sub(ls_evals),
-                ws,
-                evaluations,
-                gradient_evaluations,
+                (f0, dg0),
+                (
+                    BracketPoint {
+                        alpha,
+                        f: f_cur,
+                        dg: dg_cur,
+                    },
+                    BracketPoint {
+                        alpha: alpha_prev,
+                        f: f_prev,
+                        dg: dg_prev,
+                    },
+                ),
+                (max_evals.saturating_sub(ls_evals), ws, counts),
             );
         }
 
@@ -744,36 +768,29 @@ fn strong_wolfe_line_search<P: Objective + ?Sized>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn zoom<P: Objective + ?Sized>(
     problem: &P,
     bounds: Option<&Bounds>,
     opts: LbfgsBOptions,
-    f0: f64,
-    dg0: f64,
-    mut a_lo: f64,
-    mut f_lo: f64,
-    mut dg_lo: f64,
-    mut a_hi: f64,
-    mut f_hi: f64,
-    mut dg_hi: f64,
-    budget: usize,
-    ws: &mut LbfgsBWorkspace,
-    evaluations: &mut usize,
-    gradient_evaluations: &mut usize,
+    base: (f64, f64),
+    bracket: (BracketPoint, BracketPoint),
+    state: (usize, &mut LbfgsBWorkspace, &mut EvalCounts),
 ) -> Result<Option<(f64, f64)>> {
+    let (f0, dg0) = base;
+    let (mut lo, mut hi) = bracket;
+    let (budget, ws, counts) = state;
     let n = ws.dim;
     let c1 = opts.c1;
     let c2 = opts.c2;
 
     for _ in 0..budget.max(4) {
-        let span = (a_hi - a_lo).abs();
+        let span = (hi.alpha - lo.alpha).abs();
 
-        if span <= 1e-15 * a_lo.abs().max(a_hi.abs()).max(1.0) {
+        if span <= 1e-15 * lo.alpha.abs().max(hi.alpha.abs()).max(1.0) {
             break;
         }
 
-        let a_j = cubic_safeguarded_step(a_lo, f_lo, dg_lo, a_hi, f_hi, dg_hi);
+        let a_j = cubic_safeguarded_step(lo.alpha, lo.f, lo.dg, hi.alpha, hi.f, hi.dg);
 
         for i in 0..n {
             let raw = ws.x[i] + a_j * ws.d[i];
@@ -790,39 +807,40 @@ fn zoom<P: Objective + ?Sized>(
             opts.fd_step,
             &mut ws.fd_work,
             &mut ws.g_trial,
-            evaluations,
-            gradient_evaluations,
+            counts,
         )?;
         let dg_j = dot_slice(&ws.g_trial, &ws.d);
 
-        if f_j > f0 + c1 * a_j * dg0 || f_j >= f_lo {
-            a_hi = a_j;
-            f_hi = f_j;
-            dg_hi = dg_j;
+        if f_j > f0 + c1 * a_j * dg0 || f_j >= lo.f {
+            hi = BracketPoint {
+                alpha: a_j,
+                f: f_j,
+                dg: dg_j,
+            };
         } else {
             if dg_j.abs() <= -c2 * dg0 {
                 return Ok(Some((a_j, f_j)));
             }
 
-            if dg_j * (a_hi - a_lo) >= 0.0 {
-                a_hi = a_lo;
-                f_hi = f_lo;
-                dg_hi = dg_lo;
+            if dg_j * (hi.alpha - lo.alpha) >= 0.0 {
+                hi = lo;
             }
 
-            a_lo = a_j;
-            f_lo = f_j;
-            dg_lo = dg_j;
+            lo = BracketPoint {
+                alpha: a_j,
+                f: f_j,
+                dg: dg_j,
+            };
             ws.x_lo[..n].copy_from_slice(&ws.x_trial[..n]);
             ws.g_lo[..n].copy_from_slice(&ws.g_trial[..n]);
         }
     }
 
     // Reuse cached (ws.x_lo, ws.g_lo) without re-evaluating objective/gradient!
-    if a_lo > 0.0 && f_lo < f0 {
+    if lo.alpha > 0.0 && lo.f < f0 {
         ws.x_trial[..n].copy_from_slice(&ws.x_lo[..n]);
         ws.g_trial[..n].copy_from_slice(&ws.g_lo[..n]);
-        return Ok(Some((a_lo, f_lo)));
+        return Ok(Some((lo.alpha, lo.f)));
     }
 
     Ok(None)

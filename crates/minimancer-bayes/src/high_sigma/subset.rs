@@ -114,17 +114,21 @@ impl ActiveHighSigmaEstimator {
                 }
             } else {
                 generate_mma_level_pool_with_means(
-                    d,
-                    &self.subset.prev_seeds,
-                    chain_len,
-                    self.subset.prev_threshold.unwrap_or(f64::INFINITY),
-                    self.options.subset_proposal_std,
-                    level_seed,
+                    MmaLevelParams {
+                        dim: d,
+                        prev_seeds: &self.subset.prev_seeds,
+                        chain_len,
+                        prev_threshold: self.subset.prev_threshold.unwrap_or(f64::INFINITY),
+                        proposal_std: self.options.subset_proposal_std,
+                        seed: level_seed,
+                    },
                     surr,
                     &mut sws,
-                    &mut pool_coords,
-                    &mut pool_means,
-                    &mut is_duplicate,
+                    MmaLevelBuffers {
+                        coords: &mut pool_coords,
+                        means: &mut pool_means,
+                        is_duplicate: &mut is_duplicate,
+                    },
                 )?;
             }
 
@@ -458,22 +462,44 @@ fn generate_level0_gaussian_pool(dim: usize, n: usize, seed: u64, out: &mut [f64
     }
 }
 
-/// Generate conditional MMA MCMC chains while retaining every predicted surrogate
-/// mean directly into `means_out` AND tagging rejected copies in `is_duplicate`!
-#[allow(clippy::too_many_arguments)]
-fn generate_mma_level_pool_with_means(
+#[derive(Clone, Copy)]
+struct MmaLevelParams<'a> {
     dim: usize,
-    prev_seeds: &[Vec<f64>],
+    prev_seeds: &'a [Vec<f64>],
     chain_len: usize,
     prev_threshold: f64,
     proposal_std: f64,
     seed: u64,
+}
+
+struct MmaLevelBuffers<'a> {
+    coords: &'a mut [f64],
+    means: &'a mut [f64],
+    is_duplicate: &'a mut [bool],
+}
+
+/// Generate conditional MMA MCMC chains while retaining every predicted surrogate
+/// mean directly into `out.means` AND tagging rejected copies in `out.is_duplicate`!
+fn generate_mma_level_pool_with_means(
+    params: MmaLevelParams<'_>,
     surr: &SurrogateModel,
     ws: &mut SurrogateWorkspace,
-    coords_out: &mut [f64],
-    means_out: &mut [f64],
-    is_duplicate: &mut [bool],
+    out: MmaLevelBuffers<'_>,
 ) -> Result<()> {
+    let MmaLevelParams {
+        dim,
+        prev_seeds,
+        chain_len,
+        prev_threshold,
+        proposal_std,
+        seed,
+    } = params;
+    let MmaLevelBuffers {
+        coords: coords_out,
+        means: means_out,
+        is_duplicate,
+    } = out;
+
     let mut rng = CounterRng::new(seed);
     let mut cand = vec![0.0_f64; dim];
 

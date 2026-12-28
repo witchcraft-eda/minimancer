@@ -18,8 +18,8 @@ use gemmstone_matrix::{Col, Mat};
 use minimancer_core::{ConstrainedProblem, Error, Result, StopSignal, TerminationReason};
 
 use super::{
-    ConstrainedResult, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
-    eval_obj_grad_fd_only, powell_bfgs_update_with_scratch, validate_x0,
+    ConstrainedResult, DenseKktView, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
+    eval_obj_grad_fd_only, powell_bfgs_update_with_scratch, small_qp, small_sqp, validate_x0,
 };
 
 /// Configuration options for [`SqpSolver`].
@@ -140,6 +140,10 @@ impl SqpSolver {
         let m_g = problem.num_inequalities();
         validate_x0(n, x0)?;
 
+        if n <= small_qp::SMALL_N && m_h + m_g <= small_qp::SMALL_M {
+            return small_sqp::solve_small(&self.options, problem, x0, stop);
+        }
+
         let bounds = problem.bounds();
         let kkt_tol = self.options.kkt_tol.max(1e-14);
         let analytic_derivs = problem.has_analytic_derivatives();
@@ -229,9 +233,19 @@ impl SqpSolver {
 
             iterations = iter;
 
-            let (p_feas, d_feas, comp) = compute_dense_kkt(
-                &x, &grad, &h, &g, &jh, &jg, &lambda_h, &lambda_g, &z_l, &z_u, bounds,
-            );
+            let (p_feas, d_feas, comp) = compute_dense_kkt(DenseKktView {
+                x: &x,
+                grad: &grad,
+                h: &h,
+                g: &g,
+                jh: &jh,
+                jg: &jg,
+                lambda_h: &lambda_h,
+                lambda_g: &lambda_g,
+                z_l: &z_l,
+                z_u: &z_u,
+                bounds,
+            });
             let kkt = p_feas.max(d_feas).max(comp);
 
             if kkt <= kkt_tol {
@@ -311,14 +325,16 @@ impl SqpSolver {
                 used_elastic = true;
                 aug_gamma = 0.0;
                 let elastic = solve_elastic_qp(
-                    &b_mat,
-                    &grad,
-                    &jh,
-                    &h,
-                    &jg,
-                    &g,
-                    &d_lower,
-                    &d_upper,
+                    ElasticQpData {
+                        b_mat: &b_mat,
+                        c_vec: &grad,
+                        jh: &jh,
+                        h: &h,
+                        jg: &jg,
+                        g: &g,
+                        d_lower: &d_lower,
+                        d_upper: &d_upper,
+                    },
                     penalty.max(100.0),
                 )?;
 
@@ -351,9 +367,19 @@ impl SqpSolver {
             }
 
             // Check KKT immediately with fresh QP multipliers.
-            let (p2, d2, c2) = compute_dense_kkt(
-                &x, &grad, &h, &g, &jh, &jg, &qp_lh, &qp_lg, &qp_zl, &qp_zu, bounds,
-            );
+            let (p2, d2, c2) = compute_dense_kkt(DenseKktView {
+                x: &x,
+                grad: &grad,
+                h: &h,
+                g: &g,
+                jh: &jh,
+                jg: &jg,
+                lambda_h: &qp_lh,
+                lambda_g: &qp_lg,
+                z_l: &qp_zl,
+                z_u: &qp_zu,
+                bounds,
+            });
 
             if p2.max(d2).max(c2) <= kkt_tol {
                 lambda_h.copy_from_slice(&qp_lh);
@@ -663,9 +689,19 @@ impl SqpSolver {
             }
         }
 
-        let (p_feas, d_feas, comp) = compute_dense_kkt(
-            &x, &grad, &h, &g, &jh, &jg, &lambda_h, &lambda_g, &z_l, &z_u, bounds,
-        );
+        let (p_feas, d_feas, comp) = compute_dense_kkt(DenseKktView {
+            x: &x,
+            grad: &grad,
+            h: &h,
+            g: &g,
+            jh: &jh,
+            jg: &jg,
+            lambda_h: &lambda_h,
+            lambda_g: &lambda_g,
+            z_l: &z_l,
+            z_u: &z_u,
+            bounds,
+        });
 
         Ok(ConstrainedResult {
             x,
@@ -686,7 +722,7 @@ impl SqpSolver {
     }
 }
 
-fn sqp_violation_l1(h: &[f64], g: &[f64]) -> f64 {
+pub(super) fn sqp_violation_l1(h: &[f64], g: &[f64]) -> f64 {
     let mut v = 0.0_f64;
 
     for &hv in h {
@@ -700,7 +736,13 @@ fn sqp_violation_l1(h: &[f64], g: &[f64]) -> f64 {
     v
 }
 
-fn linearized_violation_l1(jh: &[f64], h: &[f64], jg: &[f64], g: &[f64], d: &[f64]) -> f64 {
+pub(super) fn linearized_violation_l1(
+    jh: &[f64],
+    h: &[f64],
+    jg: &[f64],
+    g: &[f64],
+    d: &[f64],
+) -> f64 {
     let n = d.len();
     let mut v = 0.0_f64;
 
@@ -915,17 +957,17 @@ impl HessianConvexifier {
 }
 
 /// Solution of an elastic fallback QP subproblem.
-struct QpSolution {
-    d: Vec<f64>,
-    lambda_h: Vec<f64>,
-    lambda_g: Vec<f64>,
-    z_l: Vec<f64>,
-    z_u: Vec<f64>,
+pub(super) struct QpSolution {
+    pub(super) d: Vec<f64>,
+    pub(super) lambda_h: Vec<f64>,
+    pub(super) lambda_g: Vec<f64>,
+    pub(super) z_l: Vec<f64>,
+    pub(super) z_u: Vec<f64>,
 }
 
 /// Reusable zero-allocation workspace for solving strictly convex dense QPs via
 /// Mehrotra primal-dual interior-point using `gemmstone_dense::PivotedLdltWorkspace`.
-struct ConvexQpWorkspace {
+pub(super) struct ConvexQpWorkspace {
     kkt: Mat<f64>,
     rhs: Col<f64>,
     ldlt: PivotedLdltWorkspace,
@@ -933,12 +975,12 @@ struct ConvexQpWorkspace {
     has_l: Vec<bool>,
     has_u: Vec<bool>,
     is_fixed: Vec<bool>,
-    d: Vec<f64>,
+    pub(super) d: Vec<f64>,
     s: Vec<f64>,
-    y_h: Vec<f64>,
-    y_g: Vec<f64>,
-    z_l: Vec<f64>,
-    z_u: Vec<f64>,
+    pub(super) y_h: Vec<f64>,
+    pub(super) y_g: Vec<f64>,
+    pub(super) z_l: Vec<f64>,
+    pub(super) z_u: Vec<f64>,
     bd: Vec<f64>,
     res_h: Vec<f64>,
     res_g: Vec<f64>,
@@ -957,7 +999,7 @@ struct ConvexQpWorkspace {
 }
 
 impl ConvexQpWorkspace {
-    fn new(n: usize, m_h: usize, m_g: usize) -> Self {
+    pub(super) fn new(n: usize, m_h: usize, m_g: usize) -> Self {
         let dim = n + m_h + m_g;
 
         Self {
@@ -998,7 +1040,7 @@ impl ConvexQpWorkspace {
     /// Returns `Ok(true)` if feasible; primal and dual solutions reside in
     /// `self.d`, `self.y_h`, `self.y_g`, `self.z_l`, `self.z_u`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn solve_convex_qp(
+    pub(super) fn solve_convex_qp(
         &mut self,
         b_mat: &[f64],
         c_vec: &[f64],
@@ -1497,23 +1539,36 @@ impl ConvexQpWorkspace {
     }
 }
 
+/// Borrowed data for an elastic $L_1$-relaxed SQP subproblem.
+#[derive(Clone, Copy)]
+pub(super) struct ElasticQpData<'a> {
+    pub(super) b_mat: &'a [f64],
+    pub(super) c_vec: &'a [f64],
+    pub(super) jh: &'a [f64],
+    pub(super) h: &'a [f64],
+    pub(super) jg: &'a [f64],
+    pub(super) g: &'a [f64],
+    pub(super) d_lower: &'a [f64],
+    pub(super) d_upper: &'a [f64],
+}
+
 /// Elastic $L_1$-relaxed feasibility QP fallback when linearized constraints
 /// are temporarily inconsistent inside the current trust region:
 ///
 /// $$\min_{d, v^+, v^-, w} \frac{1}{2} d^\top B d + c^\top d + \rho \sum (v_i^+ + v_i^-) + \rho \sum w_j$$
 /// subject to $J_h d - v^+ + v^- + h = 0$, $J_g d - w + g \le 0$, $v^+, v^-, w \ge 0$, $d_L \le d \le d_U$.
-#[allow(clippy::too_many_arguments)]
-fn solve_elastic_qp(
-    b_mat: &[f64],
-    c_vec: &[f64],
-    jh: &[f64],
-    h: &[f64],
-    jg: &[f64],
-    g: &[f64],
-    d_lower: &[f64],
-    d_upper: &[f64],
-    rho: f64,
-) -> Result<QpSolution> {
+pub(super) fn solve_elastic_qp(data: ElasticQpData<'_>, rho: f64) -> Result<QpSolution> {
+    let ElasticQpData {
+        b_mat,
+        c_vec,
+        jh,
+        h,
+        jg,
+        g,
+        d_lower,
+        d_upper,
+    } = data;
+
     let n = c_vec.len();
     let m_h = h.len();
     let m_g = g.len();

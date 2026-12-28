@@ -379,24 +379,40 @@ pub(crate) fn central_diff_grad_with_f0_into<P: Objective + ?Sized>(
     Ok(evals)
 }
 
+/// Optional bounds and step configuration for finite-difference Jacobian helpers.
+#[derive(Clone, Copy)]
+pub(crate) struct FdJacConfig<'a> {
+    pub(crate) bounds: Option<&'a Bounds>,
+    pub(crate) explicit_step: Option<f64>,
+}
+
+/// Caller-supplied scratch buffers for zero-allocation finite-difference Jacobians.
+pub(crate) struct FdJacScratch<'a> {
+    pub(crate) work_x: &'a mut [f64],
+    pub(crate) r_hi: &'a mut [f64],
+    pub(crate) r_lo: &'a mut [f64],
+}
+
 /// Zero-allocation central (or boundary-safe one-sided) finite-difference Jacobian
 /// writing row-major `m × n` entries into `jac_out` using caller-supplied scratch.
 ///
 /// # Errors
 ///
 /// Propagates residual evaluation failures or non-finite values.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn central_diff_jacobian_into<P: LeastSquaresResidual + ?Sized>(
     problem: &P,
     x: &[f64],
     r_center: &[f64],
-    bounds: Option<&Bounds>,
-    explicit_step: Option<f64>,
-    work_x: &mut [f64],
-    r_hi: &mut [f64],
-    r_lo: &mut [f64],
+    cfg: FdJacConfig<'_>,
+    scratch: FdJacScratch<'_>,
     jac_out: &mut [f64],
 ) -> Result<usize> {
+    let FdJacConfig {
+        bounds,
+        explicit_step,
+    } = cfg;
+    let FdJacScratch { work_x, r_hi, r_lo } = scratch;
+
     let n = x.len();
     let m = r_center.len();
     work_x[..n].copy_from_slice(x);
@@ -484,18 +500,20 @@ pub(crate) fn central_diff_jacobian_into<P: LeastSquaresResidual + ?Sized>(
 /// # Errors
 ///
 /// Propagates residual evaluation failures or non-finite values.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_diff_jacobian_into<P: LeastSquaresResidual + ?Sized>(
     problem: &P,
     x: &[f64],
     r_center: &[f64],
-    bounds: Option<&Bounds>,
-    explicit_step: Option<f64>,
+    cfg: FdJacConfig<'_>,
     work_x: &mut [f64],
     r_pert: &mut [f64],
     jac_out: &mut [f64],
 ) -> Result<usize> {
     const SQRT_EPS: f64 = 1.490_116_119_384_765_6e-8;
+    let FdJacConfig {
+        bounds,
+        explicit_step,
+    } = cfg;
 
     let n = x.len();
     let m = r_center.len();

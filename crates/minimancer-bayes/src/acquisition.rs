@@ -442,7 +442,6 @@ fn insert_top_k(
     min_s
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_acq_scalar(
     obj_surrogate: &SurrogateModel,
     constraint_surrogates: &[SurrogateModel],

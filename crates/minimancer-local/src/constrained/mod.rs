@@ -16,6 +16,8 @@
 //!   dense Bunch–Kaufman fallback).
 
 pub mod ipopt;
+mod small_qp;
+mod small_sqp;
 pub mod sqp;
 
 use alloc::vec;
@@ -199,22 +201,39 @@ pub(crate) fn eval_eq_jac<P: ConstrainedProblem + ?Sized>(
     Ok(())
 }
 
+/// Borrowed primal-dual state for dense KKT residual evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct DenseKktView<'a> {
+    pub(crate) x: &'a [f64],
+    pub(crate) grad: &'a [f64],
+    pub(crate) h: &'a [f64],
+    pub(crate) g: &'a [f64],
+    pub(crate) jh: &'a [f64],
+    pub(crate) jg: &'a [f64],
+    pub(crate) lambda_h: &'a [f64],
+    pub(crate) lambda_g: &'a [f64],
+    pub(crate) z_l: &'a [f64],
+    pub(crate) z_u: &'a [f64],
+    pub(crate) bounds: Option<&'a Bounds>,
+}
+
 /// Compute unscaled `(primal_feas, dual_feas, complementarity)` KKT residuals
 /// from dense gradients and Jacobians.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_dense_kkt(
-    x: &[f64],
-    grad: &[f64],
-    h: &[f64],
-    g: &[f64],
-    jh: &[f64],
-    jg: &[f64],
-    lambda_h: &[f64],
-    lambda_g: &[f64],
-    z_l: &[f64],
-    z_u: &[f64],
-    bounds: Option<&Bounds>,
-) -> (f64, f64, f64) {
+pub(crate) fn compute_dense_kkt(view: DenseKktView<'_>) -> (f64, f64, f64) {
+    let DenseKktView {
+        x,
+        grad,
+        h,
+        g,
+        jh,
+        jg,
+        lambda_h,
+        lambda_g,
+        z_l,
+        z_u,
+        bounds,
+    } = view;
+
     let n = x.len();
     let m_h = h.len();
     let m_g = g.len();

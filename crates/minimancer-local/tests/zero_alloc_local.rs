@@ -5,10 +5,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use gemmstone_dense::Mat;
-use minimancer_core::{Bounds, LeastSquaresResidual, NoStop, Objective, Result};
+use minimancer_core::{
+    Bounds, ConstrainedProblem, LeastSquaresResidual, NoStop, Objective, Result,
+};
 use minimancer_local::{
     GaussNewtonWorkspace, LbfgsB, LbfgsBOptions, LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace,
-    NelderMead, NelderMeadOptions, NelderMeadWorkspace,
+    NelderMead, NelderMeadOptions, NelderMeadWorkspace, SqpOptions, SqpSolver,
     compute_svd_regularized_step_with_workspace,
 };
 
@@ -325,4 +327,142 @@ fn sparse_kkt_refactor_and_solve_perform_zero_heap_allocations() {
 
     assert_eq!(inertia, (n, m, 0));
     assert!(rhs.iter().all(|v| v.is_finite()));
+}
+
+struct Hs71ZeroAlloc {
+    bounds: Bounds,
+}
+
+impl ConstrainedProblem for Hs71ZeroAlloc {
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn num_equalities(&self) -> usize {
+        1
+    }
+
+    fn num_inequalities(&self) -> usize {
+        1
+    }
+
+    fn eval_objective(&self, x: &[f64]) -> Result<f64> {
+        Ok(x[0] * x[3] * (x[0] + x[1] + x[2]) + x[2])
+    }
+
+    fn eval_objective_grad(&self, x: &[f64], g: &mut [f64]) -> Result<f64> {
+        g[0] = x[3] * (2.0 * x[0] + x[1] + x[2]);
+        g[1] = x[0] * x[3];
+        g[2] = x[0] * x[3] + 1.0;
+        g[3] = x[0] * (x[0] + x[1] + x[2]);
+        self.eval_objective(x)
+    }
+
+    fn eval_equalities(&self, x: &[f64], h: &mut [f64]) -> Result<()> {
+        h[0] = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3] - 40.0;
+        Ok(())
+    }
+
+    fn eval_equality_jacobian(&self, x: &[f64], jh: &mut [f64]) -> Result<()> {
+        jh[0] = 2.0 * x[0];
+        jh[1] = 2.0 * x[1];
+        jh[2] = 2.0 * x[2];
+        jh[3] = 2.0 * x[3];
+        Ok(())
+    }
+
+    fn eval_inequalities(&self, x: &[f64], g: &mut [f64]) -> Result<()> {
+        g[0] = 25.0 - x[0] * x[1] * x[2] * x[3];
+        Ok(())
+    }
+
+    fn eval_inequality_jacobian(&self, x: &[f64], jg: &mut [f64]) -> Result<()> {
+        jg[0] = -x[1] * x[2] * x[3];
+        jg[1] = -x[0] * x[2] * x[3];
+        jg[2] = -x[0] * x[1] * x[3];
+        jg[3] = -x[0] * x[1] * x[2];
+        Ok(())
+    }
+
+    fn has_analytic_derivatives(&self) -> bool {
+        true
+    }
+
+    fn has_lagrangian_hessian(&self) -> bool {
+        true
+    }
+
+    fn eval_lagrangian_hessian(
+        &self,
+        x: &[f64],
+        sf: f64,
+        lg: &[f64],
+        lh: &[f64],
+        hess: &mut [f64],
+    ) -> Result<()> {
+        let l_g = lg[0];
+        let l_h = lh[0];
+
+        hess[0] = sf * 2.0 * x[3] + 2.0 * l_h;
+        hess[1] = sf * x[3] - l_g * x[2] * x[3];
+        hess[2] = sf * x[3] - l_g * x[1] * x[3];
+        hess[3] = sf * (2.0 * x[0] + x[1] + x[2]) - l_g * x[1] * x[2];
+
+        hess[4] = hess[1];
+        hess[5] = 2.0 * l_h;
+        hess[6] = -l_g * x[0] * x[3];
+        hess[7] = sf * x[0] - l_g * x[0] * x[2];
+
+        hess[8] = hess[2];
+        hess[9] = hess[6];
+        hess[10] = 2.0 * l_h;
+        hess[11] = sf * x[0] - l_g * x[0] * x[1];
+
+        hess[12] = hess[3];
+        hess[13] = hess[7];
+        hess[14] = hess[11];
+        hess[15] = 2.0 * l_h;
+
+        Ok(())
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        Some(&self.bounds)
+    }
+}
+
+#[test]
+fn small_sqp_hs71_performs_zero_per_iteration_heap_allocations() {
+    let prob = Hs71ZeroAlloc {
+        bounds: Bounds::new(vec![1.0; 4], vec![5.0; 4]).unwrap(),
+    };
+    let solver = SqpSolver::new(SqpOptions {
+        kkt_tol: 1e-10,
+        max_iterations: 200,
+        use_exact_hessian: true,
+        ..SqpOptions::default()
+    });
+    let x0 = [1.0, 5.0, 5.0, 1.0];
+
+    ALLOC_COUNT.with(|c| c.set(0));
+    TRACKING.with(|t| t.set(true));
+
+    let res = solver.solve(&prob, &x0, &NoStop).unwrap();
+
+    TRACKING.with(|t| t.set(false));
+    let allocs = ALLOC_COUNT.with(Cell::get);
+
+    // Only the 5 output Vecs of `ConstrainedResult` (x, lambda_g, lambda_h,
+    // z_lower, z_upper) are allocated on exit; all SQP/QP iterations are 0-alloc.
+    assert_eq!(
+        allocs, 5,
+        "expected exactly 5 final-result allocs (0 per-iter), observed {allocs}"
+    );
+    assert!(res.evaluations <= 6, "evals={}", res.evaluations);
+    assert!(
+        (res.value - 17.014_017_289_156_367).abs() < 1e-12,
+        "f={}",
+        res.value
+    );
+    assert!(res.kkt_residual < 1e-10, "kkt={}", res.kkt_residual);
 }

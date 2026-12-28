@@ -67,24 +67,39 @@ fn analytical_gp_and_gek_nll_gradients_match_central_fd() {
         let mut w_mat = vec![0.0; n * n];
         let mut grad = vec![0.0; theta_gp.len()];
 
-        let _ = eval_gp_nll_only(
+        let gp_view = GpMleView {
             n,
             dim,
-            &flat,
-            &vals,
-            spec_gp,
+            flat: &flat,
+            centered_y: &vals,
+            spec: spec_gp,
+            fixed_noise: 1e-3,
+        };
+
+        let _ = eval_gp_nll_only(
+            gp_view,
             &theta_gp,
-            1e-3,
-            &mut inv_l2,
-            &mut gram,
-            &mut chol,
-            &mut tmp,
-            &mut alpha,
+            GpNllWork {
+                inv_l2: &mut inv_l2,
+                gram: &mut gram,
+                chol: &mut chol,
+                tmp: &mut tmp,
+                alpha: &mut alpha,
+            },
         )
         .unwrap();
         compute_gp_nll_grad(
-            n, dim, &flat, spec_gp, &theta_gp, 1e-3, &inv_l2, &gram, &chol, &alpha, &mut l_inv,
-            &mut w_mat, &mut grad,
+            gp_view,
+            &theta_gp,
+            GpFactoredView {
+                inv_l2: &inv_l2,
+                gram: &gram,
+                chol: &chol,
+                alpha: &alpha,
+            },
+            &mut l_inv,
+            &mut w_mat,
+            &mut grad,
         );
 
         for p in 0..theta_gp.len() {
@@ -93,33 +108,27 @@ fn analytical_gp_and_gek_nll_gradients_match_central_fd() {
             tp[p] += h;
             tm[p] -= h;
             let fp = eval_gp_nll_only(
-                n,
-                dim,
-                &flat,
-                &vals,
-                spec_gp,
+                gp_view,
                 &tp,
-                1e-3,
-                &mut inv_l2,
-                &mut gram,
-                &mut chol,
-                &mut tmp,
-                &mut alpha,
+                GpNllWork {
+                    inv_l2: &mut inv_l2,
+                    gram: &mut gram,
+                    chol: &mut chol,
+                    tmp: &mut tmp,
+                    alpha: &mut alpha,
+                },
             )
             .unwrap();
             let fm = eval_gp_nll_only(
-                n,
-                dim,
-                &flat,
-                &vals,
-                spec_gp,
+                gp_view,
                 &tm,
-                1e-3,
-                &mut inv_l2,
-                &mut gram,
-                &mut chol,
-                &mut tmp,
-                &mut alpha,
+                GpNllWork {
+                    inv_l2: &mut inv_l2,
+                    gram: &mut gram,
+                    chol: &mut chol,
+                    tmp: &mut tmp,
+                    alpha: &mut alpha,
+                },
             )
             .unwrap();
             let fd = (fp - fm) / (2.0 * h);
@@ -147,40 +156,45 @@ fn analytical_gp_and_gek_nll_gradients_match_central_fd() {
         let mut w_mat_g = vec![0.0; m * m];
         let mut grad_g = vec![0.0; theta_gek.len()];
 
-        let _ = eval_gek_nll_only(
+        let gek_view = GekMleView {
             n,
             dim,
-            &flat,
-            &obs,
-            spec_gek,
+            flat: &flat,
+            observations: &obs,
+            spec: spec_gek,
+            fixed_vn: 1e-3,
+            fixed_gn: 5e-3,
+        };
+
+        let _ = eval_gek_nll_only(
+            gek_view,
             &theta_gek,
-            1e-3,
-            5e-3,
-            &mut inv_l2,
-            &mut g_buf,
-            &mut block,
-            &mut gram_g,
-            &mut chol_g,
-            &mut tmp_g,
-            &mut alpha_g,
+            GekNllWork {
+                inv_l2: &mut inv_l2,
+                g_buf: &mut g_buf,
+                block: &mut block,
+                gram: &mut gram_g,
+                chol: &mut chol_g,
+                tmp: &mut tmp_g,
+                alpha: &mut alpha_g,
+            },
         )
         .unwrap();
         compute_gek_nll_grad(
-            n,
-            dim,
-            &flat,
-            spec_gek,
+            gek_view,
             &theta_gek,
-            1e-3,
-            5e-3,
-            &inv_l2,
-            &gram_g,
-            &chol_g,
-            &alpha_g,
-            &mut g_buf,
-            &mut l_inv_g,
-            &mut w_mat_g,
-            &mut grad_g,
+            GpFactoredView {
+                inv_l2: &inv_l2,
+                gram: &gram_g,
+                chol: &chol_g,
+                alpha: &alpha_g,
+            },
+            GekGradWork {
+                g_buf: &mut g_buf,
+                l_inv: &mut l_inv_g,
+                w_mat: &mut w_mat_g,
+                grad_out: &mut grad_g,
+            },
         );
 
         for p in 0..theta_gek.len() {
@@ -189,39 +203,31 @@ fn analytical_gp_and_gek_nll_gradients_match_central_fd() {
             tp[p] += h;
             tm[p] -= h;
             let fp = eval_gek_nll_only(
-                n,
-                dim,
-                &flat,
-                &obs,
-                spec_gek,
+                gek_view,
                 &tp,
-                1e-3,
-                5e-3,
-                &mut inv_l2,
-                &mut g_buf,
-                &mut block,
-                &mut gram_g,
-                &mut chol_g,
-                &mut tmp_g,
-                &mut alpha_g,
+                GekNllWork {
+                    inv_l2: &mut inv_l2,
+                    g_buf: &mut g_buf,
+                    block: &mut block,
+                    gram: &mut gram_g,
+                    chol: &mut chol_g,
+                    tmp: &mut tmp_g,
+                    alpha: &mut alpha_g,
+                },
             )
             .unwrap();
             let fm = eval_gek_nll_only(
-                n,
-                dim,
-                &flat,
-                &obs,
-                spec_gek,
+                gek_view,
                 &tm,
-                1e-3,
-                5e-3,
-                &mut inv_l2,
-                &mut g_buf,
-                &mut block,
-                &mut gram_g,
-                &mut chol_g,
-                &mut tmp_g,
-                &mut alpha_g,
+                GekNllWork {
+                    inv_l2: &mut inv_l2,
+                    g_buf: &mut g_buf,
+                    block: &mut block,
+                    gram: &mut gram_g,
+                    chol: &mut chol_g,
+                    tmp: &mut tmp_g,
+                    alpha: &mut alpha_g,
+                },
             )
             .unwrap();
             let fd = (fp - fm) / (2.0 * h);

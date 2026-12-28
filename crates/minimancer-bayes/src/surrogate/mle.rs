@@ -18,9 +18,74 @@ use minimancer_core::{Error, Result};
 use crate::cholesky_inc::IncrementalCholesky;
 
 use super::{
-    IncrementalGek, IncrementalGp, KernelFamily, SQRT_3, SQRT_5, eval_gek_block_fast,
-    eval_kernel_from_r2,
+    FactoredGpParts, IncrementalGek, IncrementalGp, KernelFamily, SQRT_3, SQRT_5,
+    eval_gek_block_fast, eval_kernel_from_r2, gek::FactoredGekParts,
 };
+
+pub(super) struct GekMleInput<'a> {
+    pub(super) points: &'a [&'a [f64]],
+    pub(super) values: &'a [f64],
+    pub(super) gradients: &'a [&'a [f64]],
+    pub(super) initial_kernel: GpKernel,
+    pub(super) value_noise: f64,
+    pub(super) grad_noise: f64,
+    pub(super) options: GpFitOptions,
+    pub(super) reserve_sites: usize,
+}
+
+#[derive(Clone, Copy)]
+struct GpMleView<'a> {
+    n: usize,
+    dim: usize,
+    flat: &'a [f64],
+    centered_y: &'a [f64],
+    spec: HyperSpec,
+    fixed_noise: f64,
+}
+
+struct GpNllWork<'a> {
+    inv_l2: &'a mut [f64],
+    gram: &'a mut [f64],
+    chol: &'a mut IncrementalCholesky,
+    tmp: &'a mut [f64],
+    alpha: &'a mut [f64],
+}
+
+#[derive(Clone, Copy)]
+struct GpFactoredView<'a> {
+    inv_l2: &'a [f64],
+    gram: &'a [f64],
+    chol: &'a IncrementalCholesky,
+    alpha: &'a [f64],
+}
+
+#[derive(Clone, Copy)]
+struct GekMleView<'a> {
+    n: usize,
+    dim: usize,
+    flat: &'a [f64],
+    observations: &'a [f64],
+    spec: HyperSpec,
+    fixed_vn: f64,
+    fixed_gn: f64,
+}
+
+struct GekNllWork<'a> {
+    inv_l2: &'a mut [f64],
+    g_buf: &'a mut [f64],
+    block: &'a mut [f64],
+    gram: &'a mut [f64],
+    chol: &'a mut IncrementalCholesky,
+    tmp: &'a mut [f64],
+    alpha: &'a mut [f64],
+}
+
+struct GekGradWork<'a> {
+    g_buf: &'a mut [f64],
+    l_inv: &'a mut [f64],
+    w_mat: &'a mut [f64],
+    grad_out: &'a mut [f64],
+}
 
 #[derive(Clone, Copy, Debug)]
 struct HyperSpec {
@@ -413,19 +478,25 @@ pub(super) fn fit_gp_mle_direct(
     let mut inv_l2 = vec![0.0_f64; dim];
     let mut grad = vec![0.0_f64; theta.len()];
 
-    let Some(mut nll) = eval_gp_nll_only(
+    let gp_view = GpMleView {
         n,
         dim,
-        &flat,
-        &centered_y,
+        flat: &flat,
+        centered_y: &centered_y,
         spec,
-        &theta,
         fixed_noise,
-        &mut inv_l2,
-        &mut gram,
-        &mut chol_cur,
-        &mut tmp,
-        &mut alpha_cur,
+    };
+
+    let Some(mut nll) = eval_gp_nll_only(
+        gp_view,
+        &theta,
+        GpNllWork {
+            inv_l2: &mut inv_l2,
+            gram: &mut gram,
+            chol: &mut chol_cur,
+            tmp: &mut tmp,
+            alpha: &mut alpha_cur,
+        },
     ) else {
         return IncrementalGp::fit(
             points,
@@ -437,16 +508,14 @@ pub(super) fn fit_gp_mle_direct(
     };
 
     compute_gp_nll_grad(
-        n,
-        dim,
-        &flat,
-        spec,
+        gp_view,
         &theta,
-        fixed_noise,
-        &inv_l2,
-        &gram,
-        &chol_cur,
-        &alpha_cur,
+        GpFactoredView {
+            inv_l2: &inv_l2,
+            gram: &gram,
+            chol: &chol_cur,
+            alpha: &alpha_cur,
+        },
         &mut l_inv,
         &mut w_mat,
         &mut grad,
@@ -503,18 +572,15 @@ pub(super) fn fit_gp_mle_direct(
             }
 
             if let Some(val) = eval_gp_nll_only(
-                n,
-                dim,
-                &flat,
-                &centered_y,
-                spec,
+                gp_view,
                 &trial_theta,
-                fixed_noise,
-                &mut inv_l2,
-                &mut gram_trial,
-                &mut chol_trial,
-                &mut tmp,
-                &mut alpha_trial,
+                GpNllWork {
+                    inv_l2: &mut inv_l2,
+                    gram: &mut gram_trial,
+                    chol: &mut chol_trial,
+                    tmp: &mut tmp,
+                    alpha: &mut alpha_trial,
+                },
             ) && val <= nll + 1e-4 * dg_proj
             {
                 trial_nll = val;
@@ -554,16 +620,14 @@ pub(super) fn fit_gp_mle_direct(
         // Compute exact analytical gradient ONLY at the accepted iterate!
         fill_inv_l2(spec, &theta, &mut inv_l2);
         compute_gp_nll_grad(
-            n,
-            dim,
-            &flat,
-            spec,
+            gp_view,
             &theta,
-            fixed_noise,
-            &inv_l2,
-            &gram,
-            &chol_cur,
-            &alpha_cur,
+            GpFactoredView {
+                inv_l2: &inv_l2,
+                gram: &gram,
+                chol: &chol_cur,
+                alpha: &alpha_cur,
+            },
             &mut l_inv,
             &mut w_mat,
             &mut grad,
@@ -579,16 +643,16 @@ pub(super) fn fit_gp_mle_direct(
     let (final_kernel, final_noise, _) = spec.unpack(&theta, fixed_noise, 0.0);
 
     // Return the ALREADY-FACTORED (chol_cur, alpha_cur) directly — ZERO double Cholesky!
-    Ok(IncrementalGp::from_factored(
+    Ok(IncrementalGp::from_factored(FactoredGpParts {
         dim,
-        final_kernel,
-        final_noise,
+        kernel: final_kernel,
+        noise_variance: final_noise,
         prior_mean,
-        flat,
+        points: flat,
         centered_y,
-        alpha_cur,
-        chol_cur,
-    ))
+        alpha: alpha_cur,
+        chol: chol_cur,
+    }))
 }
 
 #[inline]
@@ -605,21 +669,23 @@ fn fill_inv_l2(spec: HyperSpec, theta: &[f64], inv_l2: &mut [f64]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_gp_nll_only(
-    n: usize,
-    dim: usize,
-    flat: &[f64],
-    centered_y: &[f64],
-    spec: HyperSpec,
-    theta: &[f64],
-    fixed_noise: f64,
-    inv_l2: &mut [f64],
-    gram: &mut [f64],
-    chol: &mut IncrementalCholesky,
-    tmp: &mut [f64],
-    alpha: &mut [f64],
-) -> Option<f64> {
+fn eval_gp_nll_only(view: GpMleView<'_>, theta: &[f64], work: GpNllWork<'_>) -> Option<f64> {
+    let GpMleView {
+        n,
+        dim,
+        flat,
+        centered_y,
+        spec,
+        fixed_noise,
+    } = view;
+    let GpNllWork {
+        inv_l2,
+        gram,
+        chol,
+        tmp,
+        alpha,
+    } = work;
+
     fill_inv_l2(spec, theta, inv_l2);
     let var = theta[spec.n_ls].exp();
     let noise = if spec.optimize_noise {
@@ -670,22 +736,29 @@ fn eval_gp_nll_only(
     if nll.is_finite() { Some(nll) } else { None }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_gp_nll_grad(
-    n: usize,
-    dim: usize,
-    flat: &[f64],
-    spec: HyperSpec,
+    view: GpMleView<'_>,
     theta: &[f64],
-    fixed_noise: f64,
-    inv_l2: &[f64],
-    gram: &[f64],
-    chol: &IncrementalCholesky,
-    alpha: &[f64],
+    factored: GpFactoredView<'_>,
     l_inv: &mut [f64],
     w_mat: &mut [f64],
     grad_out: &mut [f64],
 ) {
+    let GpMleView {
+        n,
+        dim,
+        flat,
+        spec,
+        fixed_noise,
+        ..
+    } = view;
+    let GpFactoredView {
+        inv_l2,
+        gram,
+        chol,
+        alpha,
+    } = factored;
+
     grad_out.fill(0.0);
     chol.compute_inverse_into(l_inv, w_mat);
 
@@ -762,17 +835,18 @@ fn compute_gp_nll_grad(
 
 /// Direct warm-started analytical-LML fit for [`IncrementalGek`] with single-block
 /// `(d+1) × (d+1)` assembly and zero discarded Cholesky factorizations!
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fit_gek_mle_direct(
-    points: &[&[f64]],
-    values: &[f64],
-    gradients: &[&[f64]],
-    initial_kernel: GpKernel,
-    value_noise: f64,
-    grad_noise: f64,
-    options: GpFitOptions,
-    reserve_sites: usize,
-) -> Result<IncrementalGek> {
+pub(super) fn fit_gek_mle_direct(input: GekMleInput<'_>) -> Result<IncrementalGek> {
+    let GekMleInput {
+        points,
+        values,
+        gradients,
+        initial_kernel,
+        value_noise,
+        grad_noise,
+        options,
+        reserve_sites,
+    } = input;
+
     let n = points.len();
 
     if n == 0 || values.len() != n || gradients.len() != n {
@@ -836,22 +910,28 @@ pub(super) fn fit_gek_mle_direct(
     let mut block = vec![0.0_f64; stride * stride];
     let mut grad = vec![0.0_f64; theta.len()];
 
-    let Some(mut nll) = eval_gek_nll_only(
+    let gek_view = GekMleView {
         n,
         dim,
-        &flat,
-        &observations,
+        flat: &flat,
+        observations: &observations,
         spec,
-        &theta,
         fixed_vn,
         fixed_gn,
-        &mut inv_l2,
-        &mut g_buf,
-        &mut block,
-        &mut gram,
-        &mut chol_cur,
-        &mut tmp,
-        &mut alpha_cur,
+    };
+
+    let Some(mut nll) = eval_gek_nll_only(
+        gek_view,
+        &theta,
+        GekNllWork {
+            inv_l2: &mut inv_l2,
+            g_buf: &mut g_buf,
+            block: &mut block,
+            gram: &mut gram,
+            chol: &mut chol_cur,
+            tmp: &mut tmp,
+            alpha: &mut alpha_cur,
+        },
     ) else {
         return IncrementalGek::fit(
             points,
@@ -865,8 +945,20 @@ pub(super) fn fit_gek_mle_direct(
     };
 
     compute_gek_nll_grad(
-        n, dim, &flat, spec, &theta, fixed_vn, fixed_gn, &inv_l2, &gram, &chol_cur, &alpha_cur,
-        &mut g_buf, &mut l_inv, &mut w_mat, &mut grad,
+        gek_view,
+        &theta,
+        GpFactoredView {
+            inv_l2: &inv_l2,
+            gram: &gram,
+            chol: &chol_cur,
+            alpha: &alpha_cur,
+        },
+        GekGradWork {
+            g_buf: &mut g_buf,
+            l_inv: &mut l_inv,
+            w_mat: &mut w_mat,
+            grad_out: &mut grad,
+        },
     );
 
     let mut lbfgs = ProjectedLbfgs::new(6);
@@ -918,21 +1010,17 @@ pub(super) fn fit_gek_mle_direct(
             }
 
             if let Some(val) = eval_gek_nll_only(
-                n,
-                dim,
-                &flat,
-                &observations,
-                spec,
+                gek_view,
                 &trial_theta,
-                fixed_vn,
-                fixed_gn,
-                &mut inv_l2,
-                &mut g_buf,
-                &mut block,
-                &mut gram_trial,
-                &mut chol_trial,
-                &mut tmp,
-                &mut alpha_trial,
+                GekNllWork {
+                    inv_l2: &mut inv_l2,
+                    g_buf: &mut g_buf,
+                    block: &mut block,
+                    gram: &mut gram_trial,
+                    chol: &mut chol_trial,
+                    tmp: &mut tmp,
+                    alpha: &mut alpha_trial,
+                },
             ) && val <= nll + 1e-4 * dg_proj
             {
                 trial_nll = val;
@@ -971,8 +1059,20 @@ pub(super) fn fit_gek_mle_direct(
 
         fill_inv_l2(spec, &theta, &mut inv_l2);
         compute_gek_nll_grad(
-            n, dim, &flat, spec, &theta, fixed_vn, fixed_gn, &inv_l2, &gram, &chol_cur, &alpha_cur,
-            &mut g_buf, &mut l_inv, &mut w_mat, &mut grad,
+            gek_view,
+            &theta,
+            GpFactoredView {
+                inv_l2: &inv_l2,
+                gram: &gram,
+                chol: &chol_cur,
+                alpha: &alpha_cur,
+            },
+            GekGradWork {
+                g_buf: &mut g_buf,
+                l_inv: &mut l_inv,
+                w_mat: &mut w_mat,
+                grad_out: &mut grad,
+            },
         );
 
         for i in 0..theta.len() {
@@ -984,38 +1084,40 @@ pub(super) fn fit_gek_mle_direct(
 
     let (final_kernel, final_vn, final_gn) = spec.unpack(&theta, fixed_vn, fixed_gn);
 
-    Ok(IncrementalGek::from_factored(
+    Ok(IncrementalGek::from_factored(FactoredGekParts {
         dim,
-        n,
-        final_kernel,
-        final_vn,
-        final_gn,
+        n_sites: n,
+        kernel: final_kernel,
+        value_noise: final_vn,
+        grad_noise: final_gn,
         prior_mean,
-        flat,
+        points: flat,
         observations,
-        alpha_cur,
-        chol_cur,
-    ))
+        alpha: alpha_cur,
+        chol: chol_cur,
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_gek_nll_only(
-    n: usize,
-    dim: usize,
-    flat: &[f64],
-    observations: &[f64],
-    spec: HyperSpec,
-    theta: &[f64],
-    fixed_vn: f64,
-    fixed_gn: f64,
-    inv_l2: &mut [f64],
-    g_buf: &mut [f64],
-    block: &mut [f64],
-    gram: &mut [f64],
-    chol: &mut IncrementalCholesky,
-    tmp: &mut [f64],
-    alpha: &mut [f64],
-) -> Option<f64> {
+fn eval_gek_nll_only(view: GekMleView<'_>, theta: &[f64], work: GekNllWork<'_>) -> Option<f64> {
+    let GekMleView {
+        n,
+        dim,
+        flat,
+        observations,
+        spec,
+        fixed_vn,
+        fixed_gn,
+    } = view;
+    let GekNllWork {
+        inv_l2,
+        g_buf,
+        block,
+        gram,
+        chol,
+        tmp,
+        alpha,
+    } = work;
+
     fill_inv_l2(spec, theta, inv_l2);
     let var = theta[spec.n_ls].exp();
     let (v_noise, g_noise) = if spec.optimize_noise {
@@ -1083,24 +1185,34 @@ fn eval_gek_nll_only(
 
 /// Exact analytical GEK NLL gradient with respect to log length scales, log signal
 /// variance, and (optionally) log value/gradient noises!
-#[allow(clippy::too_many_arguments)]
 fn compute_gek_nll_grad(
-    n: usize,
-    dim: usize,
-    flat: &[f64],
-    spec: HyperSpec,
+    view: GekMleView<'_>,
     theta: &[f64],
-    fixed_vn: f64,
-    fixed_gn: f64,
-    inv_l2: &[f64],
-    gram: &[f64],
-    chol: &IncrementalCholesky,
-    alpha: &[f64],
-    g_buf: &mut [f64],
-    l_inv: &mut [f64],
-    w_mat: &mut [f64],
-    grad_out: &mut [f64],
+    factored: GpFactoredView<'_>,
+    work: GekGradWork<'_>,
 ) {
+    let GekMleView {
+        n,
+        dim,
+        flat,
+        spec,
+        fixed_vn,
+        fixed_gn,
+        ..
+    } = view;
+    let GpFactoredView {
+        inv_l2,
+        gram,
+        chol,
+        alpha,
+    } = factored;
+    let GekGradWork {
+        g_buf,
+        l_inv,
+        w_mat,
+        grad_out,
+    } = work;
+
     let stride = dim + 1;
     let m = n * stride;
 

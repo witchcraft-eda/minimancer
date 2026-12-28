@@ -15,7 +15,7 @@ use minimancer_core::{
     Bounds, Error, LeastSquaresResidual, OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
-use crate::deriv::central_diff_jacobian_into;
+use crate::deriv::{FdJacConfig, FdJacScratch, central_diff_jacobian_into};
 use crate::lm::{half_norm_sq, projected_grad_inf_norm};
 
 /// Metadata returned alongside an SVD-regularized minimum-norm step.
@@ -439,11 +439,15 @@ impl GaussNewtonSolver {
                     problem,
                     &ws.x,
                     &ws.r,
-                    bounds,
-                    self.options.fd_step,
-                    &mut ws.x_trial,
-                    &mut ws.r_trial,
-                    &mut ws.r_fd_lo,
+                    FdJacConfig {
+                        bounds,
+                        explicit_step: self.options.fd_step,
+                    },
+                    FdJacScratch {
+                        work_x: &mut ws.x_trial,
+                        r_hi: &mut ws.r_trial,
+                        r_lo: &mut ws.r_fd_lo,
+                    },
                     &mut ws.jac_row_major,
                 )?;
             }

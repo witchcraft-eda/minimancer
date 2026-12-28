@@ -42,8 +42,6 @@ pub use self::screening::{
     HighSigmaScreenWorkspace, StreamingScreenSummary, screen_gp_pool_with_workspace,
 };
 
-pub(crate) use self::screening::fast_normal_inv_cdf;
-
 use self::pareto::{compute_cpk, compute_sobol_src_pareto, generate_initial_gaussian_doe, l2_norm};
 use self::screening::extract_worst_from_ws;
 use self::subset::SubsetState;

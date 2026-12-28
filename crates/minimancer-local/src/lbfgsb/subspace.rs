@@ -60,21 +60,29 @@ pub(super) fn factor_schur_compact_m(cur_m: usize, theta: f64, ws: &mut LbfgsBWo
     true
 }
 
+#[derive(Clone, Copy)]
+struct CompactMView<'a> {
+    cur_m: usize,
+    cap: usize,
+    sy_mat: &'a [f64],
+    rho_hist: &'a [f64],
+    schur_l: &'a [f64],
+    schur_inv_diag: &'a [f64],
+}
+
 /// Apply `out = M * v` by solving $M^{-1} u = v$ via the factored `m x m` SPD
 /// Schur complement $R R^\top$ in strictly $O(m^2)$ flops (zero heap allocations).
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn apply_compact_m(
-    cur_m: usize,
-    cap: usize,
-    sy_mat: &[f64],
-    rho_hist: &[f64],
-    schur_l: &[f64],
-    schur_inv_diag: &[f64],
-    schur_rhs: &mut [f64],
-    v: &[f64],
-    out: &mut [f64],
-) {
+fn apply_compact_m(m: CompactMView<'_>, schur_rhs: &mut [f64], v: &[f64], out: &mut [f64]) {
+    let CompactMView {
+        cur_m,
+        cap,
+        sy_mat,
+        rho_hist,
+        schur_l,
+        schur_inv_diag,
+    } = m;
+
     // 1. r_2 = v_2 + L * D^{-1} * v_1
     for i in 0..cur_m {
         let mut rhs = v[cur_m + i];
@@ -152,12 +160,14 @@ fn apply_compact_hessian(
     }
 
     apply_compact_m(
-        cur_m,
-        ws.memory,
-        &ws.sy_mat,
-        &ws.rho_hist,
-        &ws.schur_l,
-        &ws.schur_inv_diag,
+        CompactMView {
+            cur_m,
+            cap: ws.memory,
+            sy_mat: &ws.sy_mat,
+            rho_hist: &ws.rho_hist,
+            schur_l: &ws.schur_l,
+            schur_inv_diag: &ws.schur_inv_diag,
+        },
         &mut ws.schur_rhs,
         &ws.w_tmp,
         &mut ws.m_tmp,
@@ -238,12 +248,14 @@ pub(super) fn compute_generalized_cauchy_point(
 
     if compact_ok && cur_m > 0 {
         apply_compact_m(
-            cur_m,
-            ws.memory,
-            &ws.sy_mat,
-            &ws.rho_hist,
-            &ws.schur_l,
-            &ws.schur_inv_diag,
+            CompactMView {
+                cur_m,
+                cap: ws.memory,
+                sy_mat: &ws.sy_mat,
+                rho_hist: &ws.rho_hist,
+                schur_l: &ws.schur_l,
+                schur_inv_diag: &ws.schur_inv_diag,
+            },
             &mut ws.schur_rhs,
             &ws.p_vec,
             &mut ws.m_tmp,
@@ -295,12 +307,14 @@ pub(super) fn compute_generalized_cauchy_point(
                 }
 
                 apply_compact_m(
-                    cur_m,
-                    ws.memory,
-                    &ws.sy_mat,
-                    &ws.rho_hist,
-                    &ws.schur_l,
-                    &ws.schur_inv_diag,
+                    CompactMView {
+                        cur_m,
+                        cap: ws.memory,
+                        sy_mat: &ws.sy_mat,
+                        rho_hist: &ws.rho_hist,
+                        schur_l: &ws.schur_l,
+                        schur_inv_diag: &ws.schur_inv_diag,
+                    },
                     &mut ws.schur_rhs,
                     &ws.w_tmp,
                     &mut ws.m_tmp,

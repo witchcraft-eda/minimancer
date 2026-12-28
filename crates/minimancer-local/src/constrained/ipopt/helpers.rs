@@ -92,24 +92,74 @@ pub(super) fn compute_jt_y(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Borrowed variable box-bound metadata for interior-point helpers.
+#[derive(Clone, Copy)]
+pub(super) struct IpoptBoundsView<'a> {
+    pub(super) lower: &'a [f64],
+    pub(super) upper: &'a [f64],
+    pub(super) has_l: &'a [bool],
+    pub(super) has_u: &'a [bool],
+    pub(super) is_fixed: &'a [bool],
+}
+
+/// Borrowed primal-dual iterate state for interior-point residual, RHS, and step helpers.
+#[derive(Clone, Copy)]
+pub(super) struct IpoptStateView<'a> {
+    pub(super) x: &'a [f64],
+    pub(super) s: &'a [f64],
+    pub(super) grad: &'a [f64],
+    pub(super) jt_y: &'a [f64],
+    pub(super) h: &'a [f64],
+    pub(super) g: &'a [f64],
+    pub(super) y_g: &'a [f64],
+    pub(super) z_l: &'a [f64],
+    pub(super) z_u: &'a [f64],
+}
+
+/// Borrowed primal-dual search direction slices.
+#[derive(Clone, Copy)]
+pub(super) struct IpoptStepView<'a> {
+    pub(super) dx: &'a [f64],
+    pub(super) ds: &'a [f64],
+    pub(super) dy_g: &'a [f64],
+    pub(super) dz_l: &'a [f64],
+    pub(super) dz_u: &'a [f64],
+}
+
+/// Mutable output buffers for recovering primal-dual search directions from the condensed KKT solve.
+pub(super) struct IpoptStepMut<'a> {
+    pub(super) dx: &'a mut [f64],
+    pub(super) dy_h: &'a mut [f64],
+    pub(super) dy_g: &'a mut [f64],
+    pub(super) ds: &'a mut [f64],
+    pub(super) dz_l: &'a mut [f64],
+    pub(super) dz_u: &'a mut [f64],
+}
+
 pub(super) fn compute_ipopt_residuals(
-    x: &[f64],
-    s: &[f64],
-    grad: &[f64],
-    jt_y: &[f64],
-    h: &[f64],
-    g: &[f64],
-    y_g: &[f64],
-    z_l: &[f64],
-    z_u: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
-    is_fixed: &[bool],
+    state: IpoptStateView<'_>,
+    bounds: IpoptBoundsView<'_>,
     mu: f64,
 ) -> (f64, f64, f64, f64) {
+    let IpoptStateView {
+        x,
+        s,
+        grad,
+        jt_y,
+        h,
+        g,
+        y_g,
+        z_l,
+        z_u,
+    } = state;
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        is_fixed,
+    } = bounds;
+
     let mut primal = 0.0_f64;
 
     for &hv in h {
@@ -163,26 +213,32 @@ pub(super) fn compute_ipopt_residuals(
     (primal, dual, comp_0, e_mu)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_barrier_rhs(
-    n: usize,
-    m_h: usize,
-    m_g: usize,
-    x: &[f64],
-    _s: &[f64],
-    grad: &[f64],
-    jt_y: &[f64],
-    h: &[f64],
-    g: &[f64],
-    y_g: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
-    is_fixed: &[bool],
+    state: IpoptStateView<'_>,
+    bounds: IpoptBoundsView<'_>,
     mu: f64,
     rhs: &mut [f64],
 ) {
+    let IpoptStateView {
+        x,
+        grad,
+        jt_y,
+        h,
+        g,
+        y_g,
+        ..
+    } = state;
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        is_fixed,
+    } = bounds;
+    let n = x.len();
+    let m_h = h.len();
+    let m_g = g.len();
+
     for i in 0..n {
         if is_fixed[i] {
             rhs[i] = 0.0;
@@ -211,30 +267,42 @@ pub(super) fn assemble_barrier_rhs(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_primal_dual_steps(
-    n: usize,
-    m_h: usize,
-    m_g: usize,
     sol: &[f64],
-    x: &[f64],
-    s: &[f64],
-    y_g: &[f64],
-    z_l: &[f64],
-    z_u: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
-    is_fixed: &[bool],
+    state: IpoptStateView<'_>,
+    bounds: IpoptBoundsView<'_>,
     mu: f64,
-    dx: &mut [f64],
-    dy_h: &mut [f64],
-    dy_g: &mut [f64],
-    ds: &mut [f64],
-    dz_l: &mut [f64],
-    dz_u: &mut [f64],
+    out: IpoptStepMut<'_>,
 ) {
+    let IpoptStateView {
+        x,
+        s,
+        h,
+        g,
+        y_g,
+        z_l,
+        z_u,
+        ..
+    } = state;
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        is_fixed,
+    } = bounds;
+    let IpoptStepMut {
+        dx,
+        dy_h,
+        dy_g,
+        ds,
+        dz_l,
+        dz_u,
+    } = out;
+    let n = x.len();
+    let m_h = h.len();
+    let m_g = g.len();
+
     for i in 0..n {
         dx[i] = if is_fixed[i] { 0.0 } else { sol[i] };
 
@@ -262,18 +330,21 @@ pub(super) fn recover_primal_dual_steps(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn max_primal_step(
     x: &[f64],
     dx: &[f64],
     s: &[f64],
     ds: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
+    bounds: IpoptBoundsView<'_>,
     tau: f64,
 ) -> f64 {
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        ..
+    } = bounds;
     let mut alpha = 1.0_f64;
 
     for i in 0..x.len() {
@@ -298,35 +369,29 @@ pub(super) fn max_primal_step(
     alpha.clamp(0.0, 1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn max_dual_step(
-    y_g: &[f64],
-    dy_g: &[f64],
-    z_l: &[f64],
-    dz_l: &[f64],
-    z_u: &[f64],
-    dz_u: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
+    state: IpoptStateView<'_>,
+    step: IpoptStepView<'_>,
+    bounds: IpoptBoundsView<'_>,
     tau: f64,
 ) -> f64 {
     let mut alpha = 1.0_f64;
 
-    for j in 0..y_g.len() {
-        if dy_g[j] < 0.0 {
-            let cand = -tau * y_g[j] / dy_g[j];
+    for j in 0..state.y_g.len() {
+        if step.dy_g[j] < 0.0 {
+            let cand = -tau * state.y_g[j] / step.dy_g[j];
             alpha = alpha.min(cand);
         }
     }
 
-    for i in 0..z_l.len() {
-        if has_l[i] && dz_l[i] < 0.0 {
-            let cand = -tau * z_l[i] / dz_l[i];
+    for i in 0..state.z_l.len() {
+        if bounds.has_l[i] && step.dz_l[i] < 0.0 {
+            let cand = -tau * state.z_l[i] / step.dz_l[i];
             alpha = alpha.min(cand);
         }
 
-        if has_u[i] && dz_u[i] < 0.0 {
-            let cand = -tau * z_u[i] / dz_u[i];
+        if bounds.has_u[i] && step.dz_u[i] < 0.0 {
+            let cand = -tau * state.z_u[i] / step.dz_u[i];
             alpha = alpha.min(cand);
         }
     }
@@ -334,25 +399,35 @@ pub(super) fn max_dual_step(
     alpha.clamp(0.0, 1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_complementarity_pair(
-    x: &[f64],
-    dx: &[f64],
-    s: &[f64],
-    ds: &[f64],
-    y_g: &[f64],
-    dy_g: &[f64],
-    z_l: &[f64],
-    dz_l: &[f64],
-    z_u: &[f64],
-    dz_u: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
+    state: IpoptStateView<'_>,
+    step: IpoptStepView<'_>,
+    bounds: IpoptBoundsView<'_>,
     ap: f64,
     ad: f64,
 ) -> (f64, f64) {
+    let IpoptStateView {
+        x,
+        s,
+        y_g,
+        z_l,
+        z_u,
+        ..
+    } = state;
+    let IpoptStepView {
+        dx,
+        ds,
+        dy_g,
+        dz_l,
+        dz_u,
+    } = step;
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        ..
+    } = bounds;
     let mut cur = 0.0_f64;
     let mut aff = 0.0_f64;
     let mut count = 0_usize;
@@ -400,21 +475,24 @@ pub(super) fn constraint_violation_l1(h: &[f64], g: &[f64], s: &[f64]) -> f64 {
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn barrier_objective(
     f_val: f64,
     x: &[f64],
     s: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
+    bounds: IpoptBoundsView<'_>,
     mu: f64,
 ) -> f64 {
     if mu <= 0.0 {
         return f_val;
     }
 
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        ..
+    } = bounds;
     let mut log_sum = 0.0_f64;
 
     for &sv in s {
@@ -434,19 +512,22 @@ pub(super) fn barrier_objective(
     f_val - mu * log_sum
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn barrier_directional_deriv(
     grad: &[f64],
     dx: &[f64],
     x: &[f64],
     s: &[f64],
     ds: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-    has_l: &[bool],
-    has_u: &[bool],
+    bounds: IpoptBoundsView<'_>,
     mu: f64,
 ) -> f64 {
+    let IpoptBoundsView {
+        lower,
+        upper,
+        has_l,
+        has_u,
+        ..
+    } = bounds;
     let mut d = 0.0_f64;
 
     for i in 0..x.len() {

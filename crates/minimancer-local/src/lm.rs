@@ -16,7 +16,9 @@ use minimancer_core::{
     Bounds, Error, LeastSquaresResidual, OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
-use crate::deriv::{central_diff_jacobian_into, forward_diff_jacobian_into};
+use crate::deriv::{
+    FdJacConfig, FdJacScratch, central_diff_jacobian_into, forward_diff_jacobian_into,
+};
 
 /// Configuration for [`LmSolver`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,32 +297,15 @@ impl LmSolver {
         }
 
         // Initial Jacobian and normal equations.
-        let fd_evals = eval_jacobian_into(
-            problem,
-            &ws.x,
-            &ws.r,
+        let fd_cfg = FdJacConfig {
             bounds,
-            self.options.fd_step,
-            use_central_fd,
-            &mut ws.x_trial,
-            &mut ws.r_trial,
-            &mut ws.r_fd_lo,
-            &mut ws.jac,
-        )?;
+            explicit_step: self.options.fd_step,
+        };
+        let fd_evals = eval_jacobian_into(problem, fd_cfg, use_central_fd, ws)?;
         evaluations += fd_evals;
         jacobian_evaluations += 1;
 
-        assemble_normal_equations(
-            m,
-            n,
-            &ws.jac,
-            &ws.r,
-            &mut ws.jtj,
-            &mut ws.grad,
-            &mut ws.diag_scale,
-            self.options.adaptive_scaling,
-            &mut ws.scratch,
-        );
+        assemble_normal_equations(ws, self.options.adaptive_scaling);
 
         let mut grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
         let init_grad_norm = grad_norm.max(1.0);
@@ -356,31 +341,10 @@ impl LmSolver {
         if grad_norm <= self.options.grad_tol {
             if !use_central_fd && !problem.has_jacobian() {
                 use_central_fd = true;
-                evaluations += eval_jacobian_into(
-                    problem,
-                    &ws.x,
-                    &ws.r,
-                    bounds,
-                    self.options.fd_step,
-                    true,
-                    &mut ws.x_trial,
-                    &mut ws.r_trial,
-                    &mut ws.r_fd_lo,
-                    &mut ws.jac,
-                )?;
+                evaluations += eval_jacobian_into(problem, fd_cfg, true, ws)?;
                 jacobian_evaluations += 1;
 
-                assemble_normal_equations(
-                    m,
-                    n,
-                    &ws.jac,
-                    &ws.r,
-                    &mut ws.jtj,
-                    &mut ws.grad,
-                    &mut ws.diag_scale,
-                    self.options.adaptive_scaling,
-                    &mut ws.scratch,
-                );
+                assemble_normal_equations(ws, self.options.adaptive_scaling);
                 grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
             }
 
@@ -735,31 +699,10 @@ impl LmSolver {
                 lambda = self.options.initial_tau.clamp(self.options.min_lambda, 1.0);
                 nu = 2.0;
 
-                evaluations += eval_jacobian_into(
-                    problem,
-                    &ws.x,
-                    &ws.r,
-                    bounds,
-                    self.options.fd_step,
-                    true,
-                    &mut ws.x_trial,
-                    &mut ws.r_trial,
-                    &mut ws.r_fd_lo,
-                    &mut ws.jac,
-                )?;
+                evaluations += eval_jacobian_into(problem, fd_cfg, true, ws)?;
                 jacobian_evaluations += 1;
 
-                assemble_normal_equations(
-                    m,
-                    n,
-                    &ws.jac,
-                    &ws.r,
-                    &mut ws.jtj,
-                    &mut ws.grad,
-                    &mut ws.diag_scale,
-                    self.options.adaptive_scaling,
-                    &mut ws.scratch,
-                );
+                assemble_normal_equations(ws, self.options.adaptive_scaling);
                 grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
                 continue;
             }
@@ -773,31 +716,10 @@ impl LmSolver {
                     lambda = self.options.initial_tau.clamp(self.options.min_lambda, 1.0);
                     nu = 2.0;
 
-                    evaluations += eval_jacobian_into(
-                        problem,
-                        &ws.x,
-                        &ws.r,
-                        bounds,
-                        self.options.fd_step,
-                        true,
-                        &mut ws.x_trial,
-                        &mut ws.r_trial,
-                        &mut ws.r_fd_lo,
-                        &mut ws.jac,
-                    )?;
+                    evaluations += eval_jacobian_into(problem, fd_cfg, true, ws)?;
                     jacobian_evaluations += 1;
 
-                    assemble_normal_equations(
-                        m,
-                        n,
-                        &ws.jac,
-                        &ws.r,
-                        &mut ws.jtj,
-                        &mut ws.grad,
-                        &mut ws.diag_scale,
-                        self.options.adaptive_scaling,
-                        &mut ws.scratch,
-                    );
+                    assemble_normal_equations(ws, self.options.adaptive_scaling);
                     grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
                     continue;
                 }
@@ -833,63 +755,21 @@ impl LmSolver {
                 use_central_fd = true;
             }
 
-            let fd_evals = eval_jacobian_into(
-                problem,
-                &ws.x,
-                &ws.r,
-                bounds,
-                self.options.fd_step,
-                use_central_fd,
-                &mut ws.x_trial,
-                &mut ws.r_trial,
-                &mut ws.r_fd_lo,
-                &mut ws.jac,
-            )?;
+            let fd_evals = eval_jacobian_into(problem, fd_cfg, use_central_fd, ws)?;
             evaluations += fd_evals;
             jacobian_evaluations += 1;
 
-            assemble_normal_equations(
-                m,
-                n,
-                &ws.jac,
-                &ws.r,
-                &mut ws.jtj,
-                &mut ws.grad,
-                &mut ws.diag_scale,
-                self.options.adaptive_scaling,
-                &mut ws.scratch,
-            );
+            assemble_normal_equations(ws, self.options.adaptive_scaling);
 
             grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
 
             if grad_norm <= self.options.grad_tol {
                 if !use_central_fd && !problem.has_jacobian() {
                     use_central_fd = true;
-                    evaluations += eval_jacobian_into(
-                        problem,
-                        &ws.x,
-                        &ws.r,
-                        bounds,
-                        self.options.fd_step,
-                        true,
-                        &mut ws.x_trial,
-                        &mut ws.r_trial,
-                        &mut ws.r_fd_lo,
-                        &mut ws.jac,
-                    )?;
+                    evaluations += eval_jacobian_into(problem, fd_cfg, true, ws)?;
                     jacobian_evaluations += 1;
 
-                    assemble_normal_equations(
-                        m,
-                        n,
-                        &ws.jac,
-                        &ws.r,
-                        &mut ws.jtj,
-                        &mut ws.grad,
-                        &mut ws.diag_scale,
-                        self.options.adaptive_scaling,
-                        &mut ws.scratch,
-                    );
+                    assemble_normal_equations(ws, self.options.adaptive_scaling);
                     grad_norm = projected_grad_inf_norm(&ws.x, &ws.grad, bounds);
                 }
 
@@ -957,41 +837,51 @@ fn geodesic_step_size(x: &[f64], vel: &[f64], bounds: Option<&Bounds>) -> f64 {
     h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_jacobian_into<P: LeastSquaresResidual + ?Sized>(
     problem: &P,
-    x: &[f64],
-    r: &[f64],
-    bounds: Option<&Bounds>,
-    fd_step: Option<f64>,
+    cfg: FdJacConfig<'_>,
     use_central: bool,
-    work_x: &mut [f64],
-    r_hi: &mut [f64],
-    r_lo: &mut [f64],
-    jac: &mut [f64],
+    ws: &mut LmWorkspace,
 ) -> Result<usize> {
     if problem.has_jacobian() {
-        problem.eval_jacobian(x, jac)?;
+        problem.eval_jacobian(&ws.x, &mut ws.jac)?;
         Ok(0)
     } else if use_central {
-        central_diff_jacobian_into(problem, x, r, bounds, fd_step, work_x, r_hi, r_lo, jac)
+        central_diff_jacobian_into(
+            problem,
+            &ws.x,
+            &ws.r,
+            cfg,
+            FdJacScratch {
+                work_x: &mut ws.x_trial,
+                r_hi: &mut ws.r_trial,
+                r_lo: &mut ws.r_fd_lo,
+            },
+            &mut ws.jac,
+        )
     } else {
-        forward_diff_jacobian_into(problem, x, r, bounds, fd_step, work_x, r_hi, jac)
+        forward_diff_jacobian_into(
+            problem,
+            &ws.x,
+            &ws.r,
+            cfg,
+            &mut ws.x_trial,
+            &mut ws.r_trial,
+            &mut ws.jac,
+        )
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assemble_normal_equations(
-    m: usize,
-    n: usize,
-    jac: &[f64],
-    r: &[f64],
-    jtj: &mut Mat<f64>,
-    grad: &mut [f64],
-    diag_scale: &mut [f64],
-    adaptive_scaling: bool,
-    scratch: &mut MemBuffer,
-) {
+fn assemble_normal_equations(ws: &mut LmWorkspace, adaptive_scaling: bool) {
+    let m = ws.num_residuals;
+    let n = ws.dim;
+    let jac = &ws.jac;
+    let r = &ws.r;
+    let jtj = &mut ws.jtj;
+    let grad = &mut ws.grad;
+    let diag_scale = &mut ws.diag_scale;
+    let scratch = &mut ws.scratch;
+
     grad.fill(0.0);
 
     if n >= 24

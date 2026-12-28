@@ -23,13 +23,14 @@ use minimancer_core::{
 pub use kkt::SparseKktWorkspace;
 
 use self::helpers::{
-    IpoptFilter, assemble_barrier_rhs, barrier_directional_deriv, barrier_objective,
+    IpoptBoundsView, IpoptFilter, IpoptStateView, IpoptStepMut, IpoptStepView,
+    assemble_barrier_rhs, barrier_directional_deriv, barrier_objective,
     compute_complementarity_pair, compute_ipopt_residuals, compute_jt_y, constraint_violation_l1,
     eval_fd_lagrangian_hessian, max_dual_step, max_primal_step, recover_primal_dual_steps,
 };
-use self::kkt::{KktEngine, factor_with_inertia_correction};
+use self::kkt::{KktEngine, KktSystemData, factor_with_inertia_correction};
 use super::{
-    ConstrainedResult, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
+    ConstrainedResult, DenseKktView, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
     powell_bfgs_update, validate_x0,
 };
 
@@ -296,19 +297,19 @@ impl InteriorPointSolver {
             let _ = eval_ineq_jac(problem, &res.x, &mut jg_buf, &mut ec);
         }
 
-        let (p_feas, d_feas, comp) = compute_dense_kkt(
-            &res.x,
-            &grad_final,
-            &h_final,
-            &g_final,
-            &jh_buf,
-            &jg_buf,
-            &res.lambda_h,
-            &res.lambda_g,
-            &res.z_lower,
-            &res.z_upper,
+        let (p_feas, d_feas, comp) = compute_dense_kkt(DenseKktView {
+            x: &res.x,
+            grad: &grad_final,
+            h: &h_final,
+            g: &g_final,
+            jh: &jh_buf,
+            jg: &jg_buf,
+            lambda_h: &res.lambda_h,
+            lambda_g: &res.lambda_g,
+            z_l: &res.z_lower,
+            z_u: &res.z_upper,
             bounds,
-        );
+        });
         res.primal_feasibility = p_feas;
         res.dual_feasibility = d_feas;
         res.complementarity = comp;
@@ -499,12 +500,14 @@ impl InteriorPointSolver {
 
             if engine
                 .stamp_and_factor(
-                    hess_pat,
-                    &hess_vals,
-                    jac_pat,
-                    &jac_vals,
-                    &primal_diag,
-                    &dual_diag,
+                    KktSystemData {
+                        hess_pat,
+                        hess_vals: &hess_vals,
+                        jac_pat,
+                        jac_vals: &jac_vals,
+                        primal_diag: &primal_diag,
+                        dual_diag: &dual_diag,
+                    },
                     0.0,
                     1e-8,
                 )
@@ -546,14 +549,32 @@ impl InteriorPointSolver {
 
             iterations = iter;
 
+            let bounds_view = IpoptBoundsView {
+                lower: &lower,
+                upper: &upper,
+                has_l: &has_l,
+                has_u: &has_u,
+                is_fixed: &is_fixed,
+            };
+
             // Compute J^T y into `jt_y` (0 allocs!).
             compute_jt_y(jac_pat, &jac_vals, m_h, &y_h, &y_g, &mut jt_y);
 
+            let state_view = IpoptStateView {
+                x: &x,
+                s: &s,
+                grad: &grad,
+                jt_y: &jt_y,
+                h: &h,
+                g: &g,
+                y_g: &y_g,
+                z_l: &z_l,
+                z_u: &z_u,
+            };
+
             // Evaluate unscaled NLP KKT residuals (E_0) and barrier KKT residuals (E_mu).
-            let (p_feas, d_feas, comp_0, e_mu) = compute_ipopt_residuals(
-                &x, &s, &grad, &jt_y, &h, &g, &y_g, &z_l, &z_u, &lower, &upper, &has_l, &has_u,
-                &is_fixed, mu,
-            );
+            let (p_feas, d_feas, comp_0, e_mu) =
+                compute_ipopt_residuals(state_view, bounds_view, mu);
             let kkt_0 = p_feas.max(d_feas).max(comp_0);
 
             if kkt_0 <= kkt_tol {
@@ -578,10 +599,7 @@ impl InteriorPointSolver {
                     mu = next_mu;
                     mu_updated = true;
 
-                    let (_, _, _, new_emu) = compute_ipopt_residuals(
-                        &x, &s, &grad, &jt_y, &h, &g, &y_g, &z_l, &z_u, &lower, &upper, &has_l,
-                        &has_u, &is_fixed, mu,
-                    );
+                    let (_, _, _, new_emu) = compute_ipopt_residuals(state_view, bounds_view, mu);
 
                     if new_emu > 10.0 * mu {
                         break;
@@ -638,16 +656,17 @@ impl InteriorPointSolver {
             // Factor KKT with Wächter–Biegler Algorithm IC inertia correction!
             let (delta_w_used, _delta_c_used) = factor_with_inertia_correction(
                 engine,
-                n,
-                m,
+                (n, m),
                 mu,
                 last_delta_w,
-                hess_pat,
-                &hess_vals,
-                jac_pat,
-                &jac_vals,
-                &primal_diag,
-                &dual_diag,
+                KktSystemData {
+                    hess_pat,
+                    hess_vals: &hess_vals,
+                    jac_pat,
+                    jac_vals: &jac_vals,
+                    primal_diag: &primal_diag,
+                    dual_diag: &dual_diag,
+                },
             )?;
 
             if delta_w_used > 0.0 {
@@ -655,10 +674,7 @@ impl InteriorPointSolver {
             }
 
             // Assemble condensed primal-dual barrier RHS.
-            assemble_barrier_rhs(
-                n, m_h, m_g, &x, &s, &grad, &jt_y, &h, &g, &y_g, &lower, &upper, &has_l, &has_u,
-                &is_fixed, mu, &mut rhs,
-            );
+            assemble_barrier_rhs(state_view, bounds_view, mu, &mut rhs);
 
             // Optional Mehrotra predictor-corrector acceleration when exact Hessian
             // is available and barrier constraints exist!
@@ -666,40 +682,39 @@ impl InteriorPointSolver {
 
             if self.options.use_mehrotra && has_ineq_or_bounds && exact_hessian && p_feas < 1e-1 {
                 // 1. Solve affine predictor (mu = 0) reusing the ALREADY-FACTORED KKT matrix!
-                assemble_barrier_rhs(
-                    n,
-                    m_h,
-                    m_g,
-                    &x,
-                    &s,
-                    &grad,
-                    &jt_y,
-                    &h,
-                    &g,
-                    &y_g,
-                    &lower,
-                    &upper,
-                    &has_l,
-                    &has_u,
-                    &is_fixed,
-                    0.0,
-                    &mut rhs_work,
-                );
+                assemble_barrier_rhs(state_view, bounds_view, 0.0, &mut rhs_work);
 
                 if engine.solve_in_place(&mut rhs_work).is_ok() {
                     recover_primal_dual_steps(
-                        n, m_h, m_g, &rhs_work, &x, &s, &y_g, &z_l, &z_u, &lower, &upper, &has_l,
-                        &has_u, &is_fixed, 0.0, &mut dx, &mut dy_h, &mut dy_g, &mut ds, &mut dz_l,
-                        &mut dz_u,
+                        &rhs_work,
+                        state_view,
+                        bounds_view,
+                        0.0,
+                        IpoptStepMut {
+                            dx: &mut dx,
+                            dy_h: &mut dy_h,
+                            dy_g: &mut dy_g,
+                            ds: &mut ds,
+                            dz_l: &mut dz_l,
+                            dz_u: &mut dz_u,
+                        },
                     );
 
-                    let ap_aff =
-                        max_primal_step(&x, &dx, &s, &ds, &lower, &upper, &has_l, &has_u, 1.0);
-                    let ad_aff =
-                        max_dual_step(&y_g, &dy_g, &z_l, &dz_l, &z_u, &dz_u, &has_l, &has_u, 1.0);
+                    let step_view = IpoptStepView {
+                        dx: &dx,
+                        ds: &ds,
+                        dy_g: &dy_g,
+                        dz_l: &dz_l,
+                        dz_u: &dz_u,
+                    };
+                    let ap_aff = max_primal_step(&x, &dx, &s, &ds, bounds_view, 1.0);
+                    let ad_aff = max_dual_step(state_view, step_view, bounds_view, 1.0);
                     let (mu_cur, mu_aff) = compute_complementarity_pair(
-                        &x, &dx, &s, &ds, &y_g, &dy_g, &z_l, &dz_l, &z_u, &dz_u, &lower, &upper,
-                        &has_l, &has_u, ap_aff, ad_aff,
+                        state_view,
+                        step_view,
+                        bounds_view,
+                        ap_aff,
+                        ad_aff,
                     );
 
                     if mu_cur > 1e-16 && mu_aff.is_finite() {
@@ -707,25 +722,7 @@ impl InteriorPointSolver {
                         let mu_meh = (sigma * mu_cur).min(mu).max(kkt_tol * 0.05);
 
                         // Assemble Mehrotra predictor-corrector RHS with 2nd-order cross terms.
-                        assemble_barrier_rhs(
-                            n,
-                            m_h,
-                            m_g,
-                            &x,
-                            &s,
-                            &grad,
-                            &jt_y,
-                            &h,
-                            &g,
-                            &y_g,
-                            &lower,
-                            &upper,
-                            &has_l,
-                            &has_u,
-                            &is_fixed,
-                            mu_meh,
-                            &mut rhs_work,
-                        );
+                        assemble_barrier_rhs(state_view, bounds_view, mu_meh, &mut rhs_work);
 
                         for i in 0..n {
                             if is_fixed[i] {
@@ -796,38 +793,73 @@ impl InteriorPointSolver {
                 rhs_work.copy_from_slice(&rhs);
                 engine.solve_in_place(&mut rhs_work)?;
                 recover_primal_dual_steps(
-                    n, m_h, m_g, &rhs_work, &x, &s, &y_g, &z_l, &z_u, &lower, &upper, &has_l,
-                    &has_u, &is_fixed, mu, &mut dx, &mut dy_h, &mut dy_g, &mut ds, &mut dz_l,
-                    &mut dz_u,
+                    &rhs_work,
+                    state_view,
+                    bounds_view,
+                    mu,
+                    IpoptStepMut {
+                        dx: &mut dx,
+                        dy_h: &mut dy_h,
+                        dy_g: &mut dy_g,
+                        ds: &mut ds,
+                        dz_l: &mut dz_l,
+                        dz_u: &mut dz_u,
+                    },
                 );
             }
 
             // Fraction-to-the-boundary step lengths.
             let tau = self.options.tau_min.max(1.0 - mu);
-            let mut alpha_p_max =
-                max_primal_step(&x, &dx, &s, &ds, &lower, &upper, &has_l, &has_u, tau);
-            let mut alpha_d =
-                max_dual_step(&y_g, &dy_g, &z_l, &dz_l, &z_u, &dz_u, &has_l, &has_u, tau);
+            let mut alpha_p_max = max_primal_step(&x, &dx, &s, &ds, bounds_view, tau);
+            let mut alpha_d = max_dual_step(
+                state_view,
+                IpoptStepView {
+                    dx: &dx,
+                    ds: &ds,
+                    dy_g: &dy_g,
+                    dz_l: &dz_l,
+                    dz_u: &dz_u,
+                },
+                bounds_view,
+                tau,
+            );
 
             // If Mehrotra step is very short, retry with pure monotone barrier step!
             if used_mehrotra && alpha_p_max < 0.1 {
                 rhs_work.copy_from_slice(&rhs);
                 engine.solve_in_place(&mut rhs_work)?;
                 recover_primal_dual_steps(
-                    n, m_h, m_g, &rhs_work, &x, &s, &y_g, &z_l, &z_u, &lower, &upper, &has_l,
-                    &has_u, &is_fixed, mu, &mut dx, &mut dy_h, &mut dy_g, &mut ds, &mut dz_l,
-                    &mut dz_u,
+                    &rhs_work,
+                    state_view,
+                    bounds_view,
+                    mu,
+                    IpoptStepMut {
+                        dx: &mut dx,
+                        dy_h: &mut dy_h,
+                        dy_g: &mut dy_g,
+                        ds: &mut ds,
+                        dz_l: &mut dz_l,
+                        dz_u: &mut dz_u,
+                    },
                 );
-                alpha_p_max =
-                    max_primal_step(&x, &dx, &s, &ds, &lower, &upper, &has_l, &has_u, tau);
-                alpha_d = max_dual_step(&y_g, &dy_g, &z_l, &dz_l, &z_u, &dz_u, &has_l, &has_u, tau);
+                alpha_p_max = max_primal_step(&x, &dx, &s, &ds, bounds_view, tau);
+                alpha_d = max_dual_step(
+                    state_view,
+                    IpoptStepView {
+                        dx: &dx,
+                        ds: &ds,
+                        dy_g: &dy_g,
+                        dz_l: &dz_l,
+                        dz_u: &dz_u,
+                    },
+                    bounds_view,
+                    tau,
+                );
             }
 
             let theta_cur = constraint_violation_l1(&h, &g, &s);
-            let phi_cur = barrier_objective(f_val, &x, &s, &lower, &upper, &has_l, &has_u, mu);
-            let d_phi = barrier_directional_deriv(
-                &grad, &dx, &x, &s, &ds, &lower, &upper, &has_l, &has_u, mu,
-            );
+            let phi_cur = barrier_objective(f_val, &x, &s, bounds_view, mu);
+            let d_phi = barrier_directional_deriv(&grad, &dx, &x, &s, &ds, bounds_view, mu);
 
             // Filter backtracking line search (+ Second-Order Correction on curved constraints!).
             let mut alpha_p = alpha_p_max;
@@ -883,9 +915,7 @@ impl InteriorPointSolver {
                 }
 
                 let theta_new = constraint_violation_l1(&h_trial, &g_trial, &s_trial);
-                let phi_new = barrier_objective(
-                    f_new, &x_trial, &s_trial, &lower, &upper, &has_l, &has_u, mu,
-                );
+                let phi_new = barrier_objective(f_new, &x_trial, &s_trial, bounds_view, mu);
 
                 // Check Wächter–Biegler filter + switching Armijo condition!
                 let switching = theta_cur <= filter.theta_min
@@ -939,9 +969,7 @@ impl InteriorPointSolver {
                             ds_soc[j] = (mu - s[j] * dyg_s) / yg - s[j];
                         }
 
-                        let a_soc = max_primal_step(
-                            &x, &dx_soc, &s, &ds_soc, &lower, &upper, &has_l, &has_u, tau,
-                        );
+                        let a_soc = max_primal_step(&x, &dx_soc, &s, &ds_soc, bounds_view, tau);
 
                         if a_soc > 0.25 {
                             for i in 0..n {
@@ -963,9 +991,8 @@ impl InteriorPointSolver {
                                 evaluations += 1;
                                 grad_evaluations += 1;
                                 let t_soc = constraint_violation_l1(&h_trial, &g_trial, &s_trial);
-                                let p_soc = barrier_objective(
-                                    fv, &x_trial, &s_trial, &lower, &upper, &has_l, &has_u, mu,
-                                );
+                                let p_soc =
+                                    barrier_objective(fv, &x_trial, &s_trial, bounds_view, mu);
 
                                 if filter.is_acceptable(t_soc, p_soc)
                                     && (t_soc <= (1.0 - 1e-5) * theta_cur
@@ -1096,8 +1123,25 @@ impl InteriorPointSolver {
         // Compute final unscaled KKT summary.
         compute_jt_y(jac_pat, &jac_vals, m_h, &y_h, &y_g, &mut jt_y);
         let (p_feas, d_feas, comp_0, _) = compute_ipopt_residuals(
-            &x, &s, &grad, &jt_y, &h, &g, &y_g, &z_l, &z_u, &lower, &upper, &has_l, &has_u,
-            &is_fixed, 0.0,
+            IpoptStateView {
+                x: &x,
+                s: &s,
+                grad: &grad,
+                jt_y: &jt_y,
+                h: &h,
+                g: &g,
+                y_g: &y_g,
+                z_l: &z_l,
+                z_u: &z_u,
+            },
+            IpoptBoundsView {
+                lower: &lower,
+                upper: &upper,
+                has_l: &has_l,
+                has_u: &has_u,
+                is_fixed: &is_fixed,
+            },
+            0.0,
         );
 
         Ok(ConstrainedResult {

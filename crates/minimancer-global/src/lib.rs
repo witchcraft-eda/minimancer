@@ -12,6 +12,7 @@ pub mod backfit;
 pub mod certified;
 pub mod cmaes;
 pub mod de;
+mod de_polish;
 pub mod minimax;
 pub mod nsga2;
 pub mod pipeline;

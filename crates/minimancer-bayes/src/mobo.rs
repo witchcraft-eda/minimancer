@@ -13,7 +13,9 @@ use core::cell::RefCell;
 use broomstick_core::{Elementary as _, Float as _};
 use broomstick_interpolation::{GpFitOptions, GpKernel};
 use broomstick_stats::OwenSobol;
-use broomstick_stats::acquisition::{ObjectiveSense, hypervolume_2d, hypervolume_3d};
+use broomstick_stats::acquisition::{
+    ObjectiveSense, QnehviWorkspace, hypervolume_2d, hypervolume_3d,
+};
 use minimancer_core::{
     AskTellSolver, BestSolution, Bounds, Candidate, CounterRng, DesignSpace, Error, NoStop,
     Objective, Result, TerminationReason, TrialEvaluation, TrialStatus,
@@ -304,16 +306,15 @@ impl MultiObjectiveBayesianOptimizer {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn select_ehvi_candidate(
-        &mut self,
-        fantasy_surrogates: &[IncrementalGp],
-        fantasy_box_cache: &ParetoBoxCache,
-        base_box_cache: &ParetoBoxCache,
-        pending_means: &[Vec<f64>],
-        pending_stds: &[Vec<f64>],
-        avoid: &[Vec<f64>],
-    ) -> Result<Vec<f64>> {
+    fn select_ehvi_candidate(&mut self, ctx: EhviSelectCtx<'_>) -> Result<Vec<f64>> {
+        let EhviSelectCtx {
+            fantasy_surrogates,
+            fantasy_box_cache,
+            base_box_cache,
+            pending_means,
+            pending_stds,
+            avoid,
+        } = ctx;
         let dim = self.space.dim();
         let m = self.options.reference_point.len();
         let has_discrete = self.space.has_discrete();
@@ -513,33 +514,81 @@ impl MultiObjectiveBayesianOptimizer {
 
         if !pending_means.is_empty() && !rank_pool.is_empty() {
             let mut best_q = f64::NEG_INFINITY;
-            let mut c_mean = vec![0.0_f64; m];
-            let mut c_std = vec![0.0_f64; m];
+            let q = pending_means.len() + 1;
+            let mc_samples = self.options.qnehvi_mc_samples.max(64);
 
-            for (cand_u, _) in &rank_pool {
-                for k in 0..m {
-                    if let Ok(p) = self.surrogates[k].predict_with_workspace(cand_u, &mut ws) {
-                        c_mean[k] = p.mean;
-                        c_std[k] = p.std_dev;
+            if let Ok(mut q_ws) = QnehviWorkspace::new(m, q, mc_samples, seed) {
+                if m == 2 {
+                    let mut all_means: Vec<[f64; 2]> =
+                        pending_means.iter().map(|v| [v[0], v[1]]).collect();
+                    let mut all_stds: Vec<[f64; 2]> = pending_stds
+                        .iter()
+                        .map(|v| [v[0].max(0.0), v[1].max(0.0)])
+                        .collect();
+                    all_means.push([0.0; 2]);
+                    all_stds.push([0.0; 2]);
+
+                    for (cand_u, _) in &rank_pool {
+                        for k in 0..2 {
+                            if let Ok(p) =
+                                self.surrogates[k].predict_with_workspace(cand_u, &mut ws)
+                            {
+                                all_means[q - 1][k] = p.mean;
+                                all_stds[q - 1][k] = p.std_dev.max(0.0);
+                            }
+
+                            if let Ok(fp) =
+                                fantasy_surrogates[k].predict_with_workspace(cand_u, &mut ws)
+                            {
+                                all_stds[q - 1][k] = fp.std_dev.max(0.0);
+                            }
+                        }
+
+                        let qval = base_box_cache
+                            .eval_qnehvi_2d_with_workspace(&all_means, &all_stds, &mut q_ws);
+
+                        if qval > best_q {
+                            best_q = qval;
+                            best_u = cand_u.clone();
+                        }
+                    }
+                } else {
+                    let mut all_means: Vec<[f64; 3]> =
+                        pending_means.iter().map(|v| [v[0], v[1], v[2]]).collect();
+                    let mut all_stds: Vec<[f64; 3]> = pending_stds
+                        .iter()
+                        .map(|v| [v[0].max(0.0), v[1].max(0.0), v[2].max(0.0)])
+                        .collect();
+                    all_means.push([0.0; 3]);
+                    all_stds.push([0.0; 3]);
+
+                    for (cand_u, _) in &rank_pool {
+                        for k in 0..3 {
+                            if let Ok(p) =
+                                self.surrogates[k].predict_with_workspace(cand_u, &mut ws)
+                            {
+                                all_means[q - 1][k] = p.mean;
+                                all_stds[q - 1][k] = p.std_dev.max(0.0);
+                            }
+
+                            if let Ok(fp) =
+                                fantasy_surrogates[k].predict_with_workspace(cand_u, &mut ws)
+                            {
+                                all_stds[q - 1][k] = fp.std_dev.max(0.0);
+                            }
+                        }
+
+                        let qval = base_box_cache
+                            .eval_qnehvi_3d_with_workspace(&all_means, &all_stds, &mut q_ws);
+
+                        if qval > best_q {
+                            best_q = qval;
+                            best_u = cand_u.clone();
+                        }
                     }
                 }
-
-                let mut all_means: Vec<&[f64]> = pending_means.iter().map(Vec::as_slice).collect();
-                let mut all_stds: Vec<&[f64]> = pending_stds.iter().map(Vec::as_slice).collect();
-                all_means.push(&c_mean);
-                all_stds.push(&c_std);
-
-                let qval = base_box_cache.eval_qnehvi_qmc(
-                    &all_means,
-                    &all_stds,
-                    self.options.qnehvi_mc_samples.max(16),
-                    seed,
-                );
-
-                if qval > best_q {
-                    best_q = qval;
-                    best_u = cand_u.clone();
-                }
+            } else if let Some((u, _)) = rank_pool.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                best_u = u.clone();
             }
         } else if let Some((u, _)) = rank_pool.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
             best_u = u.clone();
@@ -674,14 +723,14 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
                     ParetoBoxCache::build(&fantasy_front, &self.options.reference_point)
                 };
 
-                self.select_ehvi_candidate(
-                    &fantasy_surrogates,
-                    &fantasy_box_cache,
-                    &base_box_cache,
-                    &pending_means,
-                    &pending_stds,
-                    &avoid,
-                )?
+                self.select_ehvi_candidate(EhviSelectCtx {
+                    fantasy_surrogates: &fantasy_surrogates,
+                    fantasy_box_cache: &fantasy_box_cache,
+                    base_box_cache: &base_box_cache,
+                    pending_means: &pending_means,
+                    pending_stds: &pending_stds,
+                    avoid: &avoid,
+                })?
             } else {
                 let mut u = vec![0.0_f64; self.space.dim()];
 
@@ -880,6 +929,16 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
 
         Ok(solver)
     }
+}
+
+#[derive(Clone, Copy)]
+struct EhviSelectCtx<'a> {
+    fantasy_surrogates: &'a [IncrementalGp],
+    fantasy_box_cache: &'a ParetoBoxCache,
+    base_box_cache: &'a ParetoBoxCache,
+    pending_means: &'a [Vec<f64>],
+    pending_stds: &'a [Vec<f64>],
+    avoid: &'a [Vec<f64>],
 }
 
 struct EhviScratch {

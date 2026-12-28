@@ -18,6 +18,19 @@ use super::{
     eval_kernel_with_grad_a_fast, mle, precompute_inv_l2,
 };
 
+pub(crate) struct FactoredGekParts {
+    pub(crate) dim: usize,
+    pub(crate) n_sites: usize,
+    pub(crate) kernel: GpKernel,
+    pub(crate) value_noise: f64,
+    pub(crate) grad_noise: f64,
+    pub(crate) prior_mean: f64,
+    pub(crate) points: Vec<f64>,
+    pub(crate) observations: Vec<f64>,
+    pub(crate) alpha: Vec<f64>,
+    pub(crate) chol: IncrementalCholesky,
+}
+
 /// Gradient-Enhanced Kriging (`GEK`) surrogate pairing direct analytical-LML
 /// hyperparameter fitting with single-block `(d+1) × (d+1)` assembly and
 /// $O((N d)^2)$ incremental block Cholesky appends.
@@ -204,7 +217,7 @@ impl IncrementalGek {
         options: GpFitOptions,
         reserve_sites: usize,
     ) -> Result<Self> {
-        mle::fit_gek_mle_direct(
+        mle::fit_gek_mle_direct(mle::GekMleInput {
             points,
             values,
             gradients,
@@ -213,22 +226,22 @@ impl IncrementalGek {
             grad_noise,
             options,
             reserve_sites,
-        )
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_factored(
-        dim: usize,
-        n_sites: usize,
-        kernel: GpKernel,
-        value_noise: f64,
-        grad_noise: f64,
-        prior_mean: f64,
-        points: Vec<f64>,
-        observations: Vec<f64>,
-        alpha: Vec<f64>,
-        chol: IncrementalCholesky,
-    ) -> Self {
+    pub(crate) fn from_factored(parts: FactoredGekParts) -> Self {
+        let FactoredGekParts {
+            dim,
+            n_sites,
+            kernel,
+            value_noise,
+            grad_noise,
+            prior_mean,
+            points,
+            observations,
+            alpha,
+            chol,
+        } = parts;
         let family = KernelFamily::from_kernel(&kernel);
         let variance = kernel.variance();
         let inv_l2 = precompute_inv_l2(&kernel, dim);
