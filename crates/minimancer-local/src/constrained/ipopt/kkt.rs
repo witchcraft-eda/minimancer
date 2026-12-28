@@ -158,24 +158,46 @@ impl SparseKktWorkspace {
         .map_err(|_| Error::LinearAlgebra("SparseLdlt symbolic analysis failed"))?;
         let mut scratch = MemBuffer::new(ldlt.factor_scratch_req(Executor::Seq));
 
-        // Seed nonsingular quasi-definite values to warm-allocate numeric factor buffers
-        // once during setup so every warm `stamp_and_factor` performs ZERO heap allocations!
+        // Seed a representative saddle-point KKT matrix (`H` diagonally dominant with every
+        // structural Hessian off-diagonal active, equality dual diag = `0`, inequality dual
+        // diag = `-1`) to warm-allocate numeric factor buffers (including `SparseLdlt`'s
+        // Bunch-Kaufman fill structure when equality constraints are present) once during
+        // setup so every warm `stamp_and_factor` performs ZERO heap allocations!
         {
             let vals = kkt_mat.values_mut();
+            let off_scale = 1e-3 / (n.max(1) as f64);
+
+            for (idx, &slot) in hess_slots.iter().enumerate() {
+                vals[slot] += off_scale * (1.0 + 0.01 * ((idx % 11) as f64));
+            }
 
             for &slot in &diag_slots[..n] {
                 vals[slot] = 1.0;
             }
 
-            for &slot in &diag_slots[n..kkt_dim] {
+            for &slot in &diag_slots[n..(n + m_h)] {
+                vals[slot] = 0.0;
+            }
+
+            for &slot in &diag_slots[(n + m_h)..kkt_dim] {
                 vals[slot] = -1.0;
             }
 
-            for &slot in &jac_slots {
-                vals[slot] = 1.0;
+            for (idx, &slot) in jac_slots.iter().enumerate() {
+                vals[slot] = 1.0 + 0.01 * ((idx % 13) as f64);
             }
         }
 
+        if ldlt.factor(kkt_mat.as_view(), &mut scratch).is_err() {
+            let vals = kkt_mat.values_mut();
+            for &slot in &diag_slots[n..(n + m_h)] {
+                vals[slot] = -1.0;
+            }
+            let _ = ldlt.factor(kkt_mat.as_view(), &mut scratch);
+        }
+
+        // Run one fixed-pattern refactor pass during setup so internal BK scratch vectors
+        // (`touched0`/`touched1`/`contrib_blocks`) are pre-sized before entering the warm loop.
         let _ = ldlt.factor(kkt_mat.as_view(), &mut scratch);
 
         Ok(Self {
