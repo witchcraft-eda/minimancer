@@ -4,7 +4,7 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
@@ -21,25 +21,25 @@ items_after_statements = "warn"
 needless_bool = "warn"
 
 [workspace.dependencies]
-minimancer-core = { path = "crates/minimancer-core", version = "0.2.0", default-features = false }
-minimancer-local = { path = "crates/minimancer-local", version = "0.2.0", default-features = false }
-minimancer-global = { path = "crates/minimancer-global", version = "0.2.0", default-features = false }
-minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.2.0", default-features = false }
-broomstick-complex = { version = "0.5.1", default-features = false }
-broomstick-core = { version = "0.5.1", default-features = false }
-broomstick-differentiation = { version = "0.5.1", default-features = false }
-broomstick-interpolation = { version = "0.5.1", default-features = false }
-broomstick-interval = { version = "0.5.1", default-features = false }
-broomstick-stats = { version = "0.5.1", default-features = false }
-broomstick-views = { version = "0.5.1", default-features = false }
-cauldrun-cluster = "0.3.1"
-cauldrun-core = { version = "0.3.1", default-features = false }
-cauldrun-scheduler = "0.3.1"
-gemmstone-core = { version = "0.5.2", default-features = false }
-gemmstone-dense = { version = "0.5.2", default-features = false }
-gemmstone-lowrank = { version = "0.5.2", default-features = false }
-gemmstone-matrix = { version = "0.5.2", default-features = false }
-gemmstone-sparse = { version = "0.5.2", default-features = false }
+minimancer-core = { path = "crates/minimancer-core", version = "0.2.1", default-features = false }
+minimancer-local = { path = "crates/minimancer-local", version = "0.2.1", default-features = false }
+minimancer-global = { path = "crates/minimancer-global", version = "0.2.1", default-features = false }
+minimancer-bayes = { path = "crates/minimancer-bayes", version = "0.2.1", default-features = false }
+broomstick-complex = { version = "0.5.3", default-features = false }
+broomstick-core = { version = "0.5.3", default-features = false }
+broomstick-differentiation = { version = "0.5.3", default-features = false }
+broomstick-interpolation = { version = "0.5.3", default-features = false }
+broomstick-interval = { version = "0.5.3", default-features = false }
+broomstick-stats = { version = "0.5.3", default-features = false }
+broomstick-views = { version = "0.5.3", default-features = false }
+cauldrun-cluster = "0.3.2"
+cauldrun-core = { version = "0.3.2", default-features = false }
+cauldrun-scheduler = "0.3.2"
+gemmstone-core = { version = "0.5.3", default-features = false }
+gemmstone-dense = { version = "0.5.3", default-features = false }
+gemmstone-lowrank = { version = "0.5.3", default-features = false }
+gemmstone-matrix = { version = "0.5.3", default-features = false }
+gemmstone-sparse = { version = "0.5.3", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = { version = "2", default-features = false }
