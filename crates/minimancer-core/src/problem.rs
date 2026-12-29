@@ -281,6 +281,89 @@ pub trait ConstrainedProblem {
         Err(Error::NotSupported("analytic equality jacobian"))
     }
 
+    /// Evaluate objective $f(x)$, equalities $h(x)$, and inequalities $g(x)$
+    /// in a single combined call.
+    ///
+    /// Defaults to invoking [`Self::eval_objective`], [`Self::eval_equalities`],
+    /// and [`Self::eval_inequalities`] sequentially. Multi-output adjoint
+    /// adapters override this to share a single forward solve across all outputs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates evaluation failures or non-finite values.
+    fn eval_all_values(&self, x: &[f64], h_out: &mut [f64], g_out: &mut [f64]) -> Result<f64> {
+        let f = self.eval_objective(x)?;
+
+        if !h_out.is_empty() {
+            self.eval_equalities(x, h_out)?;
+        }
+
+        if !g_out.is_empty() {
+            self.eval_inequalities(x, g_out)?;
+        }
+
+        Ok(f)
+    }
+
+    /// Evaluate objective $f(x)$, its analytical gradient $\nabla f(x)$,
+    /// equalities $h(x)$, and inequalities $g(x)$ in a single combined call.
+    ///
+    /// Defaults to invoking [`Self::eval_objective_grad`],
+    /// [`Self::eval_equalities`], and [`Self::eval_inequalities`] sequentially.
+    /// Multi-output adjoint adapters override this to share one forward solve
+    /// and one objective adjoint back-solve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotSupported`] if analytical objective gradients are
+    /// unavailable, or propagates evaluation failures.
+    fn eval_all_values_and_obj_grad(
+        &self,
+        x: &[f64],
+        grad_out: &mut [f64],
+        h_out: &mut [f64],
+        g_out: &mut [f64],
+    ) -> Result<f64> {
+        let f = self.eval_objective_grad(x, grad_out)?;
+
+        if !h_out.is_empty() {
+            self.eval_equalities(x, h_out)?;
+        }
+
+        if !g_out.is_empty() {
+            self.eval_inequalities(x, g_out)?;
+        }
+
+        Ok(f)
+    }
+
+    /// Evaluate both equality and inequality Jacobians (`jh_out` and `jg_out`)
+    /// in a single combined call.
+    ///
+    /// Defaults to invoking [`Self::eval_equality_jacobian`] and
+    /// [`Self::eval_inequality_jacobian`] sequentially.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotSupported`] if analytical constraint Jacobians are
+    /// unavailable, or propagates evaluation failures.
+    fn eval_constraint_jacobians(
+        &self,
+        x: &[f64],
+        jh_out: &mut [f64],
+        jg_out: &mut [f64],
+    ) -> Result<()> {
+        if !jh_out.is_empty() {
+            self.eval_equality_jacobian(x, jh_out)?;
+        }
+
+        if !jg_out.is_empty() {
+            self.eval_inequality_jacobian(x, jg_out)?;
+        }
+
+        Ok(())
+    }
+
     /// Whether exact analytical objective gradient and constraint Jacobians are provided.
     #[inline]
     fn has_analytic_derivatives(&self) -> bool {

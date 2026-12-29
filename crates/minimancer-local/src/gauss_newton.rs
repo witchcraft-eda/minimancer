@@ -12,7 +12,8 @@ use broomstick_core::{Elementary as _, Float as _};
 use gemmstone_core::{Executor, MatrixView, MemBuffer, MemStack};
 use gemmstone_dense::{Col, Mat, Svd, SvdJob, SvdWorkspace};
 use minimancer_core::{
-    Bounds, Error, LeastSquaresResidual, OptimizationResult, Result, StopSignal, TerminationReason,
+    AdjointEvalStats, AdjointToLeastSquares, Bounds, Error, LeastSquaresResidual,
+    MultiOutputAdjointProblem, OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
 use crate::deriv::{FdJacConfig, FdJacScratch, central_diff_jacobian_into};
@@ -370,6 +371,55 @@ impl GaussNewtonSolver {
         let mut ws = GaussNewtonWorkspace::new(n, m)?;
 
         self.solve_with_workspace(problem, x0, problem.bounds(), stop, &mut ws)
+    }
+
+    /// Solve a [`MultiOutputAdjointProblem`] directly using its $M \times P$
+    /// adjoint Jacobian (zero finite-difference fallback) and return exact
+    /// [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid dimensions or evaluation failures.
+    pub fn solve_adjoint<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        stop: &S,
+    ) -> Result<(OptimizationResult, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToLeastSquares::new(problem);
+        let result = self.solve(&adapter, x0, stop)?;
+
+        Ok((result, adapter.stats()))
+    }
+
+    /// Solve a [`MultiOutputAdjointProblem`] reusing a pre-allocated
+    /// [`GaussNewtonWorkspace`] with zero inner-loop heap allocations and zero
+    /// finite-difference fallback, returning exact [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches or evaluation failures.
+    pub fn solve_adjoint_with_workspace<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        bounds: Option<&Bounds>,
+        stop: &S,
+        ws: &mut GaussNewtonWorkspace,
+    ) -> Result<(OptimizationResult, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToLeastSquares::new(problem);
+        let eff_bounds = bounds.or_else(|| problem.bounds());
+        let result = self.solve_with_workspace(&adapter, x0, eff_bounds, stop, ws)?;
+
+        Ok((result, adapter.stats()))
     }
 
     /// Solve `problem` reusing `ws` for all SVD and residual scratch storage with

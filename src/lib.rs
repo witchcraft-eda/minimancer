@@ -11,6 +11,17 @@ extern crate std;
 pub use minimancer_core as core;
 
 #[cfg(feature = "local")]
+pub mod adjoint;
+
+#[cfg(feature = "local")]
+pub use adjoint::{
+    AdjointDriver, minimize_adjoint_lbfgsb, solve_adjoint_gauss_newton,
+    solve_adjoint_interior_point, solve_adjoint_sqp,
+};
+#[cfg(feature = "bayes")]
+pub use adjoint::{fit_adjoint_gek, fit_adjoint_gek_mle, fit_adjoint_multi_fidelity_gek};
+
+#[cfg(feature = "local")]
 pub use minimancer_local as local;
 
 #[cfg(feature = "local")]
@@ -61,18 +72,23 @@ pub use minimancer_bayes::{
     GpKernel, GpPrediction, HighSigmaCheckpoint, HighSigmaMethod, HighSigmaOptions,
     HighSigmaReport, HighSigmaScreenWorkspace, IncrementalCholesky, IncrementalGek, IncrementalGp,
     MfBoCheckpoint, MoboCheckpoint, MoboOptions, MultiFidelityBayesianOptimizer,
-    MultiFidelityBoOptions, MultiObjectiveBayesianOptimizer, NystromFitReport, NystromGp,
+    MultiFidelityBoOptions, MultiFidelityFitOptions, MultiFidelityGek,
+    MultiFidelityGekAdjointOptions, MultiObjectiveBayesianOptimizer, NystromFitReport, NystromGp,
     NystromGpOptions, NystromPcgWorkspace, NystromSketchKind, NystromSolveMode, OffenderRank,
     StreamingScreenSummary, SurrogateModel, SurrogateWorkspace, TurboOptions,
-    maximize_acquisition_with_workspace, screen_gp_pool_with_workspace,
+    fit_multi_fidelity_gek_adjoint, maximize_acquisition_with_workspace,
+    screen_gp_pool_with_workspace,
 };
 
 pub use minimancer_core::{
-    AskTellSolver, AtomicStop, BestSolution, Bounds, Candidate, ConstrainedProblem, CounterRng,
-    DesignSpace, ESeries, Error, EvalBudget, FnGradObjective, FnObjective, LeastSquaresResidual,
-    MultiFidelityObjective, MultiObjective, NoStop, Objective, OptimizationResult, Result,
+    AdjointEvalStats, AdjointEvalTracker, AdjointObjective, AdjointToConstrainedProblem,
+    AdjointToLeastSquares, AdjointToScalarProblem, AskTellSolver, AtomicStop, BestSolution, Bounds,
+    Candidate, ConstrainedProblem, CounterRng, DesignSpace, ESeries, Error, EvalBudget,
+    FnAdjointObjective, FnGradObjective, FnMultiOutputAdjoint, FnObjective,
+    LeastSquaresAdjointObjective, LeastSquaresResidual, MultiFidelityObjective, MultiObjective,
+    MultiOutputAdjointProblem, NoStop, Objective, OptimizationResult, Result,
     SparseConstrainedProblem, SparseEntry, StopSignal, TerminationReason, TrialEvaluation,
-    TrialStatus, VariableKind, VariableSpec, run_ask_tell_sync,
+    TrialStatus, VariableKind, VariableSpec, WeightedAdjointObjective, run_ask_tell_sync,
 };
 #[cfg(feature = "parallel")]
 pub use minimancer_core::{CauldrunControl, run_ask_tell_parallel};

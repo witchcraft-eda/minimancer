@@ -12,7 +12,10 @@ use broomstick_differentiation::{
     complex_step_with, optimal_step_central, perturb, try_jacobian_into,
 };
 use broomstick_views::MatrixViewMut;
-use minimancer_core::{Bounds, Error, LeastSquaresResidual, Objective, Result};
+use minimancer_core::{
+    AdjointObjective, AdjointToLeastSquares, AdjointToScalarProblem, Bounds, Error,
+    LeastSquaresResidual, MultiOutputAdjointProblem, Objective, Result, WeightedAdjointObjective,
+};
 
 /// Configuration for [`DerivativeChecker`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -241,6 +244,54 @@ impl DerivativeChecker {
             self.options.atol,
             self.options.rtol,
         ))
+    }
+
+    /// Verify an [`AdjointObjective`] gradient at `x` against central finite
+    /// differences.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on dimension mismatch or evaluation failure.
+    pub fn check_adjoint_objective<P: AdjointObjective + ?Sized>(
+        &self,
+        problem: &P,
+        x: &[f64],
+    ) -> Result<DerivativeCheckReport> {
+        let adapter = AdjointToScalarProblem::new(problem);
+        self.check_objective_gradient(&adapter, x)
+    }
+
+    /// Verify a [`MultiOutputAdjointProblem`]'s full $M \times P$ Jacobian
+    /// (`jacobian_rows`) at `x` against central finite differences.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on dimension mismatch or evaluation failure.
+    pub fn check_multi_output_adjoint<P: MultiOutputAdjointProblem + ?Sized>(
+        &self,
+        problem: &P,
+        x: &[f64],
+    ) -> Result<DerivativeCheckReport> {
+        let adapter = AdjointToLeastSquares::new(problem);
+        self.check_jacobian(&adapter, x)
+    }
+
+    /// Verify a [`MultiOutputAdjointProblem`]'s Vector-Jacobian Product
+    /// $J(x)^\top w$ (`vjp`) at `x` against central finite differences of the
+    /// scalarized objective $w^\top r(x)$.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on dimension mismatch, non-finite weights, or
+    /// evaluation failure.
+    pub fn check_vjp<P: MultiOutputAdjointProblem + ?Sized>(
+        &self,
+        problem: &P,
+        x: &[f64],
+        weights: &[f64],
+    ) -> Result<DerivativeCheckReport> {
+        let weighted = WeightedAdjointObjective::new(problem, weights.to_vec())?;
+        self.check_adjoint_objective(&weighted, x)
     }
 }
 

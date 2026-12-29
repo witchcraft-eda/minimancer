@@ -12,8 +12,8 @@ use broomstick_core::{Elementary as _, Float as _};
 use broomstick_interpolation::{GpFitOptions, GpKernel};
 use broomstick_stats::OwenSobol;
 use minimancer_core::{
-    AskTellSolver, BestSolution, Candidate, CounterRng, DesignSpace, Error, Result,
-    TerminationReason, TrialEvaluation, TrialStatus,
+    AdjointEvalStats, AdjointObjective, AskTellSolver, BestSolution, Candidate, CounterRng,
+    DesignSpace, Error, Result, TerminationReason, TrialEvaluation, TrialStatus,
 };
 
 use crate::acquisition::{
@@ -272,6 +272,38 @@ impl BayesianOptimizer {
     #[must_use]
     pub fn turbo_restarts(&self) -> usize {
         self.turbo_state.as_ref().map_or(0, |t| t.restarts)
+    }
+
+    /// Evaluate a proposed [`Candidate`] directly on an [`AdjointObjective`]
+    /// ($1$ forward + $1$ adjoint solve, zero finite differences) and return a
+    /// gradient-bearing [`TrialEvaluation`] ready for [`AskTellSolver::tell`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches or non-finite adjoint outputs.
+    pub fn evaluate_adjoint_candidate<P: AdjointObjective + ?Sized>(
+        &self,
+        problem: &P,
+        candidate: &Candidate,
+    ) -> Result<(TrialEvaluation, AdjointEvalStats)> {
+        let dim = self.space.dim();
+
+        if problem.dim() != dim || candidate.point.len() != dim {
+            return Err(Error::DimensionMismatch {
+                expected: dim,
+                actual: if problem.dim() != dim {
+                    problem.dim()
+                } else {
+                    candidate.point.len()
+                },
+            });
+        }
+
+        let mut grad = vec![0.0_f64; dim];
+        let val = problem.eval_value_and_grad(&candidate.point, &mut grad)?;
+        let ev = TrialEvaluation::with_gradient(candidate.id, val, grad);
+
+        Ok((ev, AdjointEvalStats::new(1, 1)))
     }
 
     fn initial_kernel(&self, values: &[f64]) -> GpKernel {

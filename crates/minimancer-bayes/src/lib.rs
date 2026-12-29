@@ -23,7 +23,9 @@ pub use acquisition::{
     maximize_acquisition_with_workspace,
 };
 pub use bo::{BayesianOptimizer, BoCheckpoint, BoOptions, TurboOptions};
-pub use broomstick_interpolation::{GpFitOptions, GpKernel, GpPrediction};
+pub use broomstick_interpolation::{
+    GpFitOptions, GpKernel, GpPrediction, MultiFidelityFitOptions, MultiFidelityGek,
+};
 pub use cholesky_inc::IncrementalCholesky;
 pub use high_sigma::{
     ActiveHighSigmaEstimator, FailureSample, HighSigmaCheckpoint, HighSigmaMethod,
@@ -32,7 +34,10 @@ pub use high_sigma::{
 };
 pub use minimancer_core as core;
 pub use mobo::{MoboCheckpoint, MoboOptions, MultiObjectiveBayesianOptimizer};
-pub use multifidelity::{MfBoCheckpoint, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions};
+pub use multifidelity::{
+    MfBoCheckpoint, MultiFidelityBayesianOptimizer, MultiFidelityBoOptions,
+    MultiFidelityGekAdjointOptions, fit_multi_fidelity_gek_adjoint,
+};
 pub use nystrom::{
     NystromFitReport, NystromGp, NystromGpOptions, NystromPcgWorkspace, NystromSketchKind,
     NystromSolveMode,

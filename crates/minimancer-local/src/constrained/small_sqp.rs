@@ -128,28 +128,48 @@ where
     let jh_len = m_h * n;
     let jg_len = m_g * n;
 
-    let mut f_val = eval_obj_grad(
-        problem,
-        &x[..n],
-        &mut grad[..n],
-        &mut eval_count,
-        &mut grad_count,
-    )?;
+    let mut f_val = if analytic_derivs {
+        eval_count += 1;
+        grad_count += 1;
+        let f0 = problem.eval_all_values_and_obj_grad(
+            &x[..n],
+            &mut grad[..n],
+            &mut h[..m_h],
+            &mut g[..m_g],
+        )?;
 
-    if m_h > 0 {
-        problem.eval_equalities(&x[..n], &mut h[..m_h])?;
-        eval_eq_jac(problem, &x[..n], &mut jac[..jh_len], &mut eval_count)?;
-    }
+        if m_h > 0 || m_g > 0 {
+            let (jh_slice, jg_rest) = jac.split_at_mut(jh_len);
+            problem.eval_constraint_jacobians(&x[..n], jh_slice, &mut jg_rest[..jg_len])?;
+        }
 
-    if m_g > 0 {
-        problem.eval_inequalities(&x[..n], &mut g[..m_g])?;
-        eval_ineq_jac(
+        f0
+    } else {
+        let f0 = eval_obj_grad(
             problem,
             &x[..n],
-            &mut jac[jh_len..jh_len + jg_len],
+            &mut grad[..n],
             &mut eval_count,
+            &mut grad_count,
         )?;
-    }
+
+        if m_h > 0 {
+            problem.eval_equalities(&x[..n], &mut h[..m_h])?;
+            eval_eq_jac(problem, &x[..n], &mut jac[..jh_len], &mut eval_count)?;
+        }
+
+        if m_g > 0 {
+            problem.eval_inequalities(&x[..n], &mut g[..m_g])?;
+            eval_ineq_jac(
+                problem,
+                &x[..n],
+                &mut jac[jh_len..jh_len + jg_len],
+                &mut eval_count,
+            )?;
+        }
+
+        f0
+    };
 
     let mut lambda_h = [0.0_f64; SMALL_M];
     let mut lambda_g = [0.0_f64; SMALL_M];
@@ -475,27 +495,22 @@ where
             let obj_res = if use_fused_grad {
                 eval_count += 1;
                 grad_count += 1;
-                problem.eval_objective_grad(&x_trial[..n], &mut grad_new[..n])
+                problem.eval_all_values_and_obj_grad(
+                    &x_trial[..n],
+                    &mut grad_new[..n],
+                    &mut h_trial[..m_h],
+                    &mut g_trial[..m_g],
+                )
             } else {
                 eval_count += 1;
-                problem.eval_objective(&x_trial[..n])
+                problem.eval_all_values(&x_trial[..n], &mut h_trial[..m_h], &mut g_trial[..m_g])
             };
 
             let eval_ok = match obj_res {
                 Ok(fv) if fv.is_finite() => {
                     let grad_ok = !use_fused_grad || grad_new[..n].iter().all(|v| v.is_finite());
-                    let eq_ok = m_h == 0
-                        || problem
-                            .eval_equalities(&x_trial[..n], &mut h_trial[..m_h])
-                            .is_ok();
-                    let ineq_ok = m_g == 0
-                        || problem
-                            .eval_inequalities(&x_trial[..n], &mut g_trial[..m_g])
-                            .is_ok();
 
                     if grad_ok
-                        && eq_ok
-                        && ineq_ok
                         && h_trial[..m_h].iter().all(|v| v.is_finite())
                         && g_trial[..m_g].iter().all(|v| v.is_finite())
                     {
@@ -637,16 +652,13 @@ where
                         b.project_into(&mut x_trial[..n]);
                     }
 
-                    if let Ok(fv) = problem.eval_objective(&x_trial[..n])
-                        && fv.is_finite()
-                        && (m_h == 0
-                            || problem
-                                .eval_equalities(&x_trial[..n], &mut h_trial[..m_h])
-                                .is_ok())
-                        && (m_g == 0
-                            || problem
-                                .eval_inequalities(&x_trial[..n], &mut g_trial[..m_g])
-                                .is_ok())
+                    if let Ok(fv) = problem.eval_all_values(
+                        &x_trial[..n],
+                        &mut h_trial[..m_h],
+                        &mut g_trial[..m_g],
+                    ) && fv.is_finite()
+                        && h_trial[..m_h].iter().all(|v| v.is_finite())
+                        && g_trial[..m_g].iter().all(|v| v.is_finite())
                     {
                         eval_count += 1;
                         let t_soc = sqp_violation_l1(&h_trial[..m_h], &g_trial[..m_g]);
@@ -710,22 +722,33 @@ where
             )?;
         }
 
-        if m_h > 0 {
-            eval_eq_jac(
-                problem,
-                &x_trial[..n],
-                &mut jac_new[..jh_len],
-                &mut eval_count,
-            )?;
-        }
+        if analytic_derivs {
+            if m_h > 0 || m_g > 0 {
+                let (jh_slice, jg_rest) = jac_new.split_at_mut(jh_len);
+                problem.eval_constraint_jacobians(
+                    &x_trial[..n],
+                    jh_slice,
+                    &mut jg_rest[..jg_len],
+                )?;
+            }
+        } else {
+            if m_h > 0 {
+                eval_eq_jac(
+                    problem,
+                    &x_trial[..n],
+                    &mut jac_new[..jh_len],
+                    &mut eval_count,
+                )?;
+            }
 
-        if m_g > 0 {
-            eval_ineq_jac(
-                problem,
-                &x_trial[..n],
-                &mut jac_new[jh_len..jh_len + jg_len],
-                &mut eval_count,
-            )?;
+            if m_g > 0 {
+                eval_ineq_jac(
+                    problem,
+                    &x_trial[..n],
+                    &mut jac_new[jh_len..jh_len + jg_len],
+                    &mut eval_count,
+                )?;
+            }
         }
 
         for i in 0..m_h {

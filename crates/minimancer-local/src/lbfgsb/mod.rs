@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use minimancer_core::{
-    Bounds, Error, Objective, OptimizationResult, Result, StopSignal, TerminationReason,
+    AdjointEvalStats, AdjointObjective, AdjointToScalarProblem, Bounds, Error, Objective,
+    OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
 use crate::deriv::central_diff_grad_with_f0_into;
@@ -245,6 +246,55 @@ impl LbfgsB {
             iterations: summary.iterations,
             termination: summary.termination,
         })
+    }
+
+    /// Minimize an [`AdjointObjective`] directly using its combined value-and-gradient
+    /// adjoint evaluation (zero finite-difference fallback) and return exact
+    /// [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid options, dimension mismatches, or callback failures.
+    pub fn solve_adjoint<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        stop: &S,
+    ) -> Result<(OptimizationResult, AdjointEvalStats)>
+    where
+        P: AdjointObjective + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToScalarProblem::new(problem);
+        let result = self.solve(&adapter, x0, stop)?;
+
+        Ok((result, adapter.stats()))
+    }
+
+    /// Minimize an [`AdjointObjective`] reusing `ws` with **zero warm-loop heap
+    /// allocations** and zero finite-difference fallback, returning exact
+    /// [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches, invalid options, or callback failures.
+    pub fn solve_adjoint_in_place<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        bounds: Option<&Bounds>,
+        stop: &S,
+        ws: &mut LbfgsBWorkspace,
+    ) -> Result<(LbfgsBStepSummary, AdjointEvalStats)>
+    where
+        P: AdjointObjective + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToScalarProblem::new(problem);
+        let eff_bounds = bounds.or_else(|| problem.bounds());
+        let summary = self.solve_in_place(&adapter, x0, eff_bounds, stop, ws)?;
+
+        Ok((summary, adapter.stats()))
     }
 
     /// Minimize `problem` reusing `ws` with **zero heap allocations** during the solve loop.

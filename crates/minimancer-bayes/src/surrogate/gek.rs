@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use broomstick_interpolation::{GpFitOptions, GpKernel, GpPrediction, GpPredictionWithGradient};
-use minimancer_core::{Error, Result};
+use minimancer_core::{AdjointEvalStats, AdjointObjective, Error, Result};
 
 use crate::cholesky_inc::IncrementalCholesky;
 
@@ -229,6 +229,79 @@ impl IncrementalGek {
         })
     }
 
+    /// Evaluate a batch of design points directly on an [`AdjointObjective`]
+    /// ($1$ forward + $1$ adjoint solve per site, zero finite differences) and
+    /// fit an [`IncrementalGek`] surrogate with explicit hyperparameters.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty or mismatched points, non-finite adjoint evaluations, or
+    /// Cholesky factorization failures.
+    pub fn fit_adjoint<P: AdjointObjective + ?Sized>(
+        problem: &P,
+        points: &[&[f64]],
+        kernel: GpKernel,
+        value_noise: f64,
+        grad_noise: f64,
+        reserve_sites: usize,
+    ) -> Result<(Self, AdjointEvalStats)> {
+        let (values, flat_grads, stats) = eval_adjoint_batch(problem, points)?;
+        let dim = problem.dim();
+        let grad_refs: Vec<&[f64]> = (0..points.len())
+            .map(|i| &flat_grads[i * dim..(i + 1) * dim])
+            .collect();
+
+        let gek = Self::fit(
+            points,
+            &values,
+            &grad_refs,
+            kernel,
+            value_noise,
+            grad_noise,
+            reserve_sites,
+        )?;
+
+        Ok((gek, stats))
+    }
+
+    /// Evaluate a batch of design points directly on an [`AdjointObjective`]
+    /// ($1$ forward + $1$ adjoint solve per site, zero finite differences) and
+    /// fit an [`IncrementalGek`] surrogate with direct analytical-LML MLE
+    /// hyperparameter optimization.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty or mismatched points, non-finite adjoint evaluations, or
+    /// MLE / Cholesky failures.
+    pub fn fit_adjoint_mle<P: AdjointObjective + ?Sized>(
+        problem: &P,
+        points: &[&[f64]],
+        initial_kernel: GpKernel,
+        value_noise: f64,
+        grad_noise: f64,
+        options: GpFitOptions,
+        reserve_sites: usize,
+    ) -> Result<(Self, AdjointEvalStats)> {
+        let (values, flat_grads, stats) = eval_adjoint_batch(problem, points)?;
+        let dim = problem.dim();
+        let grad_refs: Vec<&[f64]> = (0..points.len())
+            .map(|i| &flat_grads[i * dim..(i + 1) * dim])
+            .collect();
+
+        let gek = Self::fit_mle(
+            points,
+            &values,
+            &grad_refs,
+            initial_kernel,
+            value_noise,
+            grad_noise,
+            options,
+            reserve_sites,
+        )?;
+
+        Ok((gek, stats))
+    }
+
     pub(crate) fn from_factored(parts: FactoredGekParts) -> Self {
         let FactoredGekParts {
             dim,
@@ -318,13 +391,99 @@ impl IncrementalGek {
         grad: &[f64],
         ws: &mut SurrogateWorkspace,
     ) -> Result<()> {
+        self.append_site_core(x, y, Some(grad), ws)
+    }
+
+    /// Evaluate a single point `x` directly on an [`AdjointObjective`] ($1$
+    /// forward + $1$ adjoint solve, zero finite differences) and append the
+    /// resulting `(x, y, grad)` site in $O(M^2)$ flops with **zero warm-loop
+    /// heap allocations** when site capacity and `ws` are pre-reserved.
+    ///
+    /// Returns the evaluated scalar value $f(x)$ and exact [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches, non-finite adjoint outputs, or non-SPD
+    /// Cholesky updates.
+    pub fn append_adjoint_site<P: AdjointObjective + ?Sized>(
+        &mut self,
+        problem: &P,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<(f64, AdjointEvalStats)> {
+        let d = self.dim;
+
+        if problem.dim() != d || x.len() != d {
+            return Err(Error::DimensionMismatch {
+                expected: d,
+                actual: if problem.dim() != d {
+                    problem.dim()
+                } else {
+                    x.len()
+                },
+            });
+        }
+
+        ws.ensure_dim(d);
+
+        let y = problem.eval_value_and_grad(x, &mut ws.u_buf[..d])?;
+
+        if !y.is_finite() || !ws.u_buf[..d].iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        self.append_site_core(x, y, None, ws)?;
+
+        Ok((y, AdjointEvalStats::new(1, 1)))
+    }
+
+    /// Evaluate and incrementally append a batch of points directly from an
+    /// [`AdjointObjective`] with **zero warm-loop heap allocations** when site
+    /// capacity and `ws` are pre-reserved.
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches, non-finite adjoint outputs, or non-SPD
+    /// Cholesky updates.
+    pub fn append_adjoint_sites_batch<P: AdjointObjective + ?Sized>(
+        &mut self,
+        problem: &P,
+        points: &[&[f64]],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<AdjointEvalStats> {
+        let mut total = AdjointEvalStats::default();
+
+        for &pt in points {
+            let (_, step_stats) = self.append_adjoint_site(problem, pt, ws)?;
+            total = total.merge(step_stats);
+        }
+
+        Ok(total)
+    }
+
+    fn append_site_core(
+        &mut self,
+        x: &[f64],
+        y: f64,
+        grad: Option<&[f64]>,
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<()> {
         let d = self.dim;
         let stride = d + 1;
 
-        if x.len() != d || grad.len() != d {
+        if x.len() != d {
             return Err(Error::DimensionMismatch {
                 expected: d,
-                actual: x.len().min(grad.len()),
+                actual: x.len(),
+            });
+        }
+
+        if let Some(g) = grad
+            && g.len() != d
+        {
+            return Err(Error::DimensionMismatch {
+                expected: d,
+                actual: g.len(),
             });
         }
 
@@ -387,7 +546,12 @@ impl IncrementalGek {
 
         self.points.extend_from_slice(x);
         self.observations.push(y - self.prior_mean);
-        self.observations.extend_from_slice(grad);
+
+        match grad {
+            Some(g) => self.observations.extend_from_slice(g),
+            None => self.observations.extend_from_slice(&ws.u_buf[..d]),
+        }
+
         self.alpha.resize(new_m, 0.0);
         self.n_sites += 1;
 
@@ -634,4 +798,46 @@ impl IncrementalGek {
             variance_grad: ws.var_grad[..self.dim].to_vec(),
         })
     }
+}
+
+pub(crate) fn eval_adjoint_batch<P: AdjointObjective + ?Sized>(
+    problem: &P,
+    points: &[&[f64]],
+) -> Result<(Vec<f64>, Vec<f64>, AdjointEvalStats)> {
+    let n = points.len();
+    let dim = problem.dim();
+
+    if n == 0 {
+        return Err(Error::InvalidParameter("at least one point is required"));
+    }
+
+    if dim == 0 {
+        return Err(Error::InvalidParameter("GEK dimension must be >= 1"));
+    }
+
+    let mut values = Vec::with_capacity(n);
+    let mut flat_grads = vec![0.0_f64; n * dim];
+    let mut stats = AdjointEvalStats::default();
+
+    for (i, &pt) in points.iter().enumerate() {
+        if pt.len() != dim {
+            return Err(Error::DimensionMismatch {
+                expected: dim,
+                actual: pt.len(),
+            });
+        }
+
+        let grad_slot = &mut flat_grads[i * dim..(i + 1) * dim];
+        let val = problem.eval_value_and_grad(pt, grad_slot)?;
+
+        if !val.is_finite() || !grad_slot.iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        values.push(val);
+        stats.record_forward(1);
+        stats.record_adjoint(1);
+    }
+
+    Ok((values, flat_grads, stats))
 }

@@ -8,12 +8,19 @@ extern crate alloc;
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
 
+pub mod adjoint;
 pub mod ask_tell;
 pub mod control;
 pub mod error;
 pub mod problem;
 pub mod rng;
 pub mod space;
+
+pub use adjoint::{
+    AdjointEvalStats, AdjointEvalTracker, AdjointObjective, AdjointToConstrainedProblem,
+    AdjointToLeastSquares, AdjointToScalarProblem, FnAdjointObjective, FnMultiOutputAdjoint,
+    LeastSquaresAdjointObjective, MultiOutputAdjointProblem, WeightedAdjointObjective,
+};
 
 #[cfg(feature = "parallel")]
 pub use ask_tell::run_ask_tell_parallel;
@@ -548,5 +555,124 @@ mod tests {
         assert_eq!(phys_out[2], 1.0);
         assert_eq!(phys_out[4], 24.0);
         assert!((phys_out[6] - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adjoint_traits_adapters_and_eval_stats_work_end_to_end() {
+        // Arrange
+        let obj = FnAdjointObjective::new(
+            3,
+            |x| Ok(x[0] * x[0] + 2.0 * x[1] * x[1] + 3.0 * x[2] * x[2]),
+            |x, g| {
+                g[0] = 2.0 * x[0];
+                g[1] = 4.0 * x[1];
+                g[2] = 6.0 * x[2];
+                Ok(x[0] * x[0] + 2.0 * x[1] * x[1] + 3.0 * x[2] * x[2])
+            },
+        )
+        .with_bounds(Bounds::new(vec![-2.0; 3], vec![2.0; 3]).unwrap());
+
+        let scalar = AdjointToScalarProblem::new(&obj);
+        let x = [1.0, -0.5, 0.25];
+        let mut grad = [0.0_f64; 3];
+
+        // Act
+        let v0 = scalar.eval(&x).unwrap();
+        let v1 = scalar.eval_with_grad(&x, &mut grad).unwrap();
+
+        // Assert
+        assert!(scalar.has_gradient());
+        assert!((v0 - v1).abs() < 1e-14);
+        assert!((grad[0] - 2.0).abs() < 1e-14);
+        assert!((grad[1] + 2.0).abs() < 1e-14);
+        assert!((grad[2] - 1.5).abs() < 1e-14);
+        assert_eq!(scalar.stats(), AdjointEvalStats::new(2, 1));
+        assert_eq!(scalar.stats().total_solves(), 3);
+        assert!((scalar.stats().forward_speedup_vs(20) - 10.0).abs() < 1e-12);
+
+        // Multi-output adjoint problem (M = 3: 1 obj + 1 eq + 1 ineq, P = 2).
+        let multi = FnMultiOutputAdjoint::new(
+            2,
+            3,
+            |x, out| {
+                out[0] = x[0] * x[0] + x[1] * x[1];
+                out[1] = x[0] + x[1] - 1.0;
+                out[2] = 0.2 - x[0];
+                Ok(())
+            },
+            |x, w, g| {
+                g[0] = w[0] * (2.0 * x[0]) + w[1] - w[2];
+                g[1] = w[0] * (2.0 * x[1]) + w[1];
+                Ok(())
+            },
+        );
+
+        let ls = AdjointToLeastSquares::new(&multi);
+        let mut r = [0.0_f64; 3];
+        let mut j = [0.0_f64; 6];
+        ls.eval_residuals(&[0.5, 0.5], &mut r).unwrap();
+        ls.eval_jacobian(&[0.5, 0.5], &mut j).unwrap();
+
+        assert!(ls.has_jacobian());
+        assert!((r[0] - 0.5).abs() < 1e-14);
+        assert!(r[1].abs() < 1e-14);
+        assert!((r[2] + 0.3).abs() < 1e-14);
+        assert!((j[0] - 1.0).abs() < 1e-14 && (j[1] - 1.0).abs() < 1e-14);
+        assert!((j[2] - 1.0).abs() < 1e-14 && (j[3] - 1.0).abs() < 1e-14);
+        assert!((j[4] + 1.0).abs() < 1e-14 && j[5].abs() < 1e-14);
+        assert_eq!(ls.stats(), AdjointEvalStats::new(1, 3));
+
+        // Constrained adapter fused + error validation.
+        assert!(AdjointToConstrainedProblem::new(&multi, 2, 1).is_err());
+
+        let nlp = AdjointToConstrainedProblem::new(&multi, 1, 1).unwrap();
+        let mut g_obj = [0.0_f64; 2];
+        let mut h = [0.0_f64; 1];
+        let mut g = [0.0_f64; 1];
+        let mut jh = [0.0_f64; 2];
+        let mut jg = [0.0_f64; 2];
+
+        let f_fused = nlp
+            .eval_all_values_and_obj_grad(&[0.5, 0.5], &mut g_obj, &mut h, &mut g)
+            .unwrap();
+        nlp.eval_constraint_jacobians(&[0.5, 0.5], &mut jh, &mut jg)
+            .unwrap();
+
+        assert!((f_fused - 0.5).abs() < 1e-14);
+        assert!(h[0].abs() < 1e-14);
+        assert!((g[0] + 0.3).abs() < 1e-14);
+        assert!((g_obj[0] - 1.0).abs() < 1e-14 && (g_obj[1] - 1.0).abs() < 1e-14);
+        assert!((jh[0] - 1.0).abs() < 1e-14 && (jh[1] - 1.0).abs() < 1e-14);
+        assert!((jg[0] + 1.0).abs() < 1e-14 && jg[1].abs() < 1e-14);
+        assert_eq!(nlp.stats(), AdjointEvalStats::new(1, 3));
+
+        // Verify heap fallback path when M > 64 (M = 70, P = 2).
+        let large_m = FnMultiOutputAdjoint::new(
+            2,
+            70,
+            |x, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = ((i + 1) as f64) * x[0] - 0.5 * x[1];
+                }
+                Ok(())
+            },
+            |_x, w, g| {
+                let mut g0 = 0.0_f64;
+                let mut g1 = 0.0_f64;
+
+                for (i, &wi) in w.iter().enumerate() {
+                    g0 += wi * ((i + 1) as f64);
+                    g1 -= 0.5 * wi;
+                }
+
+                g[0] = g0;
+                g[1] = g1;
+                Ok(())
+            },
+        );
+        let mut large_jac = vec![0.0_f64; 140];
+        large_m.jacobian_rows(&[1.0, 2.0], &mut large_jac).unwrap();
+        assert!((large_jac[138] - 70.0).abs() < 1e-12);
+        assert!((large_jac[139] + 0.5).abs() < 1e-12);
     }
 }

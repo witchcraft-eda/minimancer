@@ -16,7 +16,8 @@ use core::cell::Cell;
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
 use minimancer_core::{
-    Bounds, ConstrainedProblem, Result, SparseConstrainedProblem, SparseEntry, StopSignal,
+    AdjointEvalStats, AdjointToConstrainedProblem, Bounds, ConstrainedProblem,
+    MultiOutputAdjointProblem, Result, SparseConstrainedProblem, SparseEntry, StopSignal,
     TerminationReason,
 };
 
@@ -31,7 +32,7 @@ use self::helpers::{
 use self::kkt::{KktEngine, KktSystemData, factor_with_inertia_correction};
 use super::{
     ConstrainedResult, DenseKktView, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
-    powell_bfgs_update, validate_x0,
+    eval_obj_grad_fd_only, powell_bfgs_update, validate_x0,
 };
 
 /// Lagrangian Hessian strategy for dense [`ConstrainedProblem`] solves.
@@ -139,11 +140,43 @@ impl InteriorPointSolver {
             hess_pat,
             jac_pat,
             true,
-            |x, grad| problem.eval_objective_and_grad(x, grad),
-            |x, h, g| problem.eval_constraints(x, h, g),
+            |x, grad, h, g| {
+                let f = problem.eval_objective_and_grad(x, grad)?;
+                problem.eval_constraints(x, h, g)?;
+                Ok(f)
+            },
             |x, jv| problem.eval_jacobian_values(x, jv),
             |x, obj_f, lh, lg, hv| problem.eval_hessian_values(x, obj_f, lh, lg, hv),
         )
+    }
+
+    /// Solve a [`MultiOutputAdjointProblem`] directly as a constrained nonlinear
+    /// program (`outputs[0]` = objective, next `num_equalities` = $h(x) = 0$,
+    /// remaining `num_inequalities` = $g(x) \le 0$) using exact adjoint
+    /// gradients and constraint Jacobians with zero finite-difference fallback
+    /// (under default [`HessianApproximation::Auto`] or
+    /// [`HessianApproximation::Bfgs`]), returning exact [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects mismatched output counts, invalid starting points, or numerical
+    /// failures.
+    pub fn solve_adjoint<P, S>(
+        &self,
+        problem: &P,
+        num_equalities: usize,
+        num_inequalities: usize,
+        x0: &[f64],
+        stop: &S,
+    ) -> Result<(ConstrainedResult, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToConstrainedProblem::new(problem, num_equalities, num_inequalities)?;
+        let result = self.solve(&adapter, x0, stop)?;
+
+        Ok((result, adapter.stats()))
     }
 
     /// Solve a dense [`ConstrainedProblem`] (automatically using analytical
@@ -201,6 +234,8 @@ impl InteriorPointSolver {
         let mut jh_buf = vec![0.0_f64; m_h * n];
         let mut jg_buf = vec![0.0_f64; m_g * n];
 
+        let analytic_derivs = problem.has_analytic_derivatives();
+
         let mut res = self.run_interior_point_core(
             n,
             m_h,
@@ -212,31 +247,36 @@ impl InteriorPointSolver {
             &hess_pat,
             &jac_pat,
             use_exact_hess || use_fd_hess,
-            |x, grad| {
+            |x, grad, h, g| {
                 let mut ec = eval_counter.get();
                 let mut gc = grad_counter.get();
-                let val = eval_obj_grad(problem, x, grad, &mut ec, &mut gc)?;
+
+                let val = if analytic_derivs {
+                    ec += 1;
+                    gc += 1;
+                    problem.eval_all_values_and_obj_grad(x, grad, h, g)?
+                } else {
+                    let f0 = problem.eval_all_values(x, h, g)?;
+                    ec += 1;
+                    eval_obj_grad_fd_only(problem, x, grad, &mut ec, &mut gc)?;
+                    f0
+                };
+
                 eval_counter.set(ec);
                 grad_counter.set(gc);
                 Ok(val)
             },
-            |x, h, g| {
-                if m_h > 0 {
-                    problem.eval_equalities(x, h)?;
-                }
-
-                if m_g > 0 {
-                    problem.eval_inequalities(x, g)?;
-                }
-
-                eval_counter.set(eval_counter.get() + 1);
-                Ok(())
-            },
             |x, jv| {
-                let mut ec = eval_counter.get();
-                eval_eq_jac(problem, x, &mut jh_buf, &mut ec)?;
-                eval_ineq_jac(problem, x, &mut jg_buf, &mut ec)?;
-                eval_counter.set(ec);
+                if analytic_derivs {
+                    if m_h > 0 || m_g > 0 {
+                        problem.eval_constraint_jacobians(x, &mut jh_buf, &mut jg_buf)?;
+                    }
+                } else {
+                    let mut ec = eval_counter.get();
+                    eval_eq_jac(problem, x, &mut jh_buf, &mut ec)?;
+                    eval_ineq_jac(problem, x, &mut jg_buf, &mut ec)?;
+                    eval_counter.set(ec);
+                }
 
                 for i in 0..m_h {
                     let dst = &mut jv[i * n..(i + 1) * n];
@@ -285,16 +325,32 @@ impl InteriorPointSolver {
         let mut grad_final = vec![0.0_f64; n];
         let mut ec = eval_counter.get();
         let mut gc = grad_counter.get();
-        let _ = eval_obj_grad(problem, &res.x, &mut grad_final, &mut ec, &mut gc);
 
-        if m_h > 0 {
-            let _ = problem.eval_equalities(&res.x, &mut h_final);
-            let _ = eval_eq_jac(problem, &res.x, &mut jh_buf, &mut ec);
-        }
+        if analytic_derivs {
+            ec += 1;
+            gc += 1;
+            let _ = problem.eval_all_values_and_obj_grad(
+                &res.x,
+                &mut grad_final,
+                &mut h_final,
+                &mut g_final,
+            );
 
-        if m_g > 0 {
-            let _ = problem.eval_inequalities(&res.x, &mut g_final);
-            let _ = eval_ineq_jac(problem, &res.x, &mut jg_buf, &mut ec);
+            if m_h > 0 || m_g > 0 {
+                let _ = problem.eval_constraint_jacobians(&res.x, &mut jh_buf, &mut jg_buf);
+            }
+        } else {
+            let _ = eval_obj_grad(problem, &res.x, &mut grad_final, &mut ec, &mut gc);
+
+            if m_h > 0 {
+                let _ = problem.eval_equalities(&res.x, &mut h_final);
+                let _ = eval_eq_jac(problem, &res.x, &mut jh_buf, &mut ec);
+            }
+
+            if m_g > 0 {
+                let _ = problem.eval_inequalities(&res.x, &mut g_final);
+                let _ = eval_ineq_jac(problem, &res.x, &mut jg_buf, &mut ec);
+            }
         }
 
         let (p_feas, d_feas, comp) = compute_dense_kkt(DenseKktView {
@@ -321,7 +377,7 @@ impl InteriorPointSolver {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn run_interior_point_core<S, FO, FC, FJ, FH>(
+    fn run_interior_point_core<S, FO, FJ, FH>(
         &self,
         n: usize,
         m_h: usize,
@@ -333,15 +389,13 @@ impl InteriorPointSolver {
         hess_pat: &[SparseEntry],
         jac_pat: &[SparseEntry],
         exact_hessian: bool,
-        mut eval_obj_grad: FO,
-        mut eval_cons: FC,
+        mut eval_obj_grad_and_cons: FO,
         mut eval_jac: FJ,
         mut eval_hess: FH,
     ) -> Result<ConstrainedResult>
     where
         S: StopSignal + ?Sized,
-        FO: FnMut(&[f64], &mut [f64]) -> Result<f64>,
-        FC: FnMut(&[f64], &mut [f64], &mut [f64]) -> Result<()>,
+        FO: FnMut(&[f64], &mut [f64], &mut [f64], &mut [f64]) -> Result<f64>,
         FJ: FnMut(&[f64], &mut [f64]) -> Result<()>,
         FH: FnMut(&[f64], f64, &[f64], &[f64], &mut [f64]) -> Result<()>,
     {
@@ -453,8 +507,7 @@ impl InteriorPointSolver {
         let mut prev_jac_vals = vec![0.0_f64; jac_pat.len()];
         let mut have_prev_bfgs = false;
 
-        let mut f_val = eval_obj_grad(&x, &mut grad)?;
-        eval_cons(&x, &mut h, &mut g)?;
+        let mut f_val = eval_obj_grad_and_cons(&x, &mut grad, &mut h, &mut g)?;
         eval_jac(&x, &mut jac_vals)?;
         let mut evaluations = 1_usize;
         let mut grad_evaluations = 1_usize;
@@ -891,20 +944,22 @@ impl InteriorPointSolver {
                     continue;
                 }
 
-                let eval_ok = match eval_obj_grad(&x_trial, &mut grad_trial) {
-                    Ok(fv) if fv.is_finite() => {
+                let eval_ok = match eval_obj_grad_and_cons(
+                    &x_trial,
+                    &mut grad_trial,
+                    &mut h_trial,
+                    &mut g_trial,
+                ) {
+                    Ok(fv)
+                        if fv.is_finite()
+                            && grad_trial.iter().all(|v| v.is_finite())
+                            && h_trial.iter().all(|v| v.is_finite())
+                            && g_trial.iter().all(|v| v.is_finite()) =>
+                    {
                         evaluations += 1;
                         grad_evaluations += 1;
-
-                        if eval_cons(&x_trial, &mut h_trial, &mut g_trial).is_ok()
-                            && h_trial.iter().all(|v| v.is_finite())
-                            && g_trial.iter().all(|v| v.is_finite())
-                        {
-                            f_new = fv;
-                            true
-                        } else {
-                            false
-                        }
+                        f_new = fv;
+                        true
                     }
                     _ => false,
                 };
@@ -984,9 +1039,15 @@ impl InteriorPointSolver {
                                 s_trial[j] = s[j] + a_soc * ds_soc[j];
                             }
 
-                            if let Ok(fv) = eval_obj_grad(&x_trial, &mut grad_trial)
-                                && fv.is_finite()
-                                && eval_cons(&x_trial, &mut h_trial, &mut g_trial).is_ok()
+                            if let Ok(fv) = eval_obj_grad_and_cons(
+                                &x_trial,
+                                &mut grad_trial,
+                                &mut h_trial,
+                                &mut g_trial,
+                            ) && fv.is_finite()
+                                && grad_trial.iter().all(|v| v.is_finite())
+                                && h_trial.iter().all(|v| v.is_finite())
+                                && g_trial.iter().all(|v| v.is_finite())
                             {
                                 evaluations += 1;
                                 grad_evaluations += 1;
@@ -1037,9 +1098,12 @@ impl InteriorPointSolver {
                     s_trial[j] = s[j] + a_fb * ds[j];
                 }
 
-                if let Ok(fv) = eval_obj_grad(&x_trial, &mut grad_trial)
+                if let Ok(fv) =
+                    eval_obj_grad_and_cons(&x_trial, &mut grad_trial, &mut h_trial, &mut g_trial)
                     && fv.is_finite()
-                    && eval_cons(&x_trial, &mut h_trial, &mut g_trial).is_ok()
+                    && grad_trial.iter().all(|v| v.is_finite())
+                    && h_trial.iter().all(|v| v.is_finite())
+                    && g_trial.iter().all(|v| v.is_finite())
                 {
                     f_new = fv;
                     evaluations += 1;

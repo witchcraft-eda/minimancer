@@ -13,7 +13,8 @@ use gemmstone_core::{Executor, MatrixView, MemBuffer, MemStack, Side};
 use gemmstone_dense::{Cholesky, CholeskyWorkspace, Col, Mat};
 use gemmstone_matrix::OpView;
 use minimancer_core::{
-    Bounds, Error, LeastSquaresResidual, OptimizationResult, Result, StopSignal, TerminationReason,
+    AdjointEvalStats, AdjointToLeastSquares, Bounds, Error, LeastSquaresResidual,
+    MultiOutputAdjointProblem, OptimizationResult, Result, StopSignal, TerminationReason,
 };
 
 use crate::deriv::{
@@ -245,6 +246,55 @@ impl LmSolver {
             iterations: summary.iterations,
             termination: summary.termination,
         })
+    }
+
+    /// Solve a [`MultiOutputAdjointProblem`] directly using its $M \times P$
+    /// adjoint Jacobian (zero finite-difference fallback) and return exact
+    /// [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches, invalid options, or callback failures.
+    pub fn solve_adjoint<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        stop: &S,
+    ) -> Result<(OptimizationResult, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToLeastSquares::new(problem);
+        let result = self.solve(&adapter, x0, stop)?;
+
+        Ok((result, adapter.stats()))
+    }
+
+    /// Solve a [`MultiOutputAdjointProblem`] into a pre-allocated [`LmWorkspace`]
+    /// with zero warm-loop heap allocations and zero finite-difference fallback,
+    /// returning exact [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches or callback failures.
+    pub fn solve_adjoint_in_place<P, S>(
+        &self,
+        problem: &P,
+        x0: &[f64],
+        bounds: Option<&Bounds>,
+        stop: &S,
+        ws: &mut LmWorkspace,
+    ) -> Result<(LmStepSummary, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToLeastSquares::new(problem);
+        let eff_bounds = bounds.or_else(|| problem.bounds());
+        let summary = self.solve_in_place(&adapter, x0, eff_bounds, stop, ws)?;
+
+        Ok((summary, adapter.stats()))
     }
 
     /// Solve `problem` into a pre-allocated [`LmWorkspace`] with **zero heap allocations**

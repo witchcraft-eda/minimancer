@@ -18,13 +18,15 @@ use broomstick_interpolation::{
 use broomstick_stats::OwenSobol;
 use broomstick_stats::acquisition::{ObjectiveSense, expected_improvement};
 use minimancer_core::{
-    AskTellSolver, BestSolution, Bounds, Candidate, CounterRng, DesignSpace, Error, NoStop,
-    Objective, Result, TerminationReason, TrialEvaluation, TrialStatus,
+    AdjointEvalStats, AdjointObjective, AskTellSolver, BestSolution, Bounds, Candidate, CounterRng,
+    DesignSpace, Error, NoStop, Objective, Result, TerminationReason, TrialEvaluation, TrialStatus,
 };
 use minimancer_local::{LbfgsB, LbfgsBOptions, LbfgsBWorkspace};
 
 use crate::bo::{l2_dist_sq, sample_qmc_unit};
-use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
+use crate::surrogate::{
+    IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace, eval_adjoint_batch,
+};
 
 /// Configuration for [`MultiFidelityBayesianOptimizer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +201,64 @@ impl MultiFidelityBayesianOptimizer {
     #[must_use]
     pub const fn model(&self) -> Option<&MultiFidelityGek> {
         self.mf_model.as_ref()
+    }
+
+    /// Evaluate a proposed [`Candidate`] directly on low- and high-fidelity
+    /// [`AdjointObjective`]s ($1$ forward + $1$ adjoint solve, zero finite
+    /// differences), returning the gradient-bearing [`TrialEvaluation`] and
+    /// `(low_stats, high_stats)` ready for [`AskTellSolver::tell`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimension mismatches or non-finite adjoint outputs.
+    pub fn evaluate_adjoint_candidate<PL, PH>(
+        &self,
+        low_problem: &PL,
+        high_problem: &PH,
+        candidate: &Candidate,
+    ) -> Result<(TrialEvaluation, AdjointEvalStats, AdjointEvalStats)>
+    where
+        PL: AdjointObjective + ?Sized,
+        PH: AdjointObjective + ?Sized,
+    {
+        let dim = self.space.dim();
+
+        if candidate.point.len() != dim {
+            return Err(Error::DimensionMismatch {
+                expected: dim,
+                actual: candidate.point.len(),
+            });
+        }
+
+        let mut grad = vec![0.0_f64; dim];
+
+        if candidate.fidelity == 0 {
+            if low_problem.dim() != dim {
+                return Err(Error::DimensionMismatch {
+                    expected: dim,
+                    actual: low_problem.dim(),
+                });
+            }
+
+            let val = low_problem.eval_value_and_grad(&candidate.point, &mut grad)?;
+            let ev = TrialEvaluation::with_gradient(candidate.id, val, grad)
+                .with_fidelity(0, self.options.low_cost);
+
+            Ok((ev, AdjointEvalStats::new(1, 1), AdjointEvalStats::default()))
+        } else {
+            if high_problem.dim() != dim {
+                return Err(Error::DimensionMismatch {
+                    expected: dim,
+                    actual: high_problem.dim(),
+                });
+            }
+
+            let val = high_problem.eval_value_and_grad(&candidate.point, &mut grad)?;
+            let ev = TrialEvaluation::with_gradient(candidate.id, val, grad)
+                .with_fidelity(candidate.fidelity, self.options.high_cost);
+
+            Ok((ev, AdjointEvalStats::default(), AdjointEvalStats::new(1, 1)))
+        }
     }
 
     fn fit_models(&mut self) -> Result<()> {
@@ -797,4 +857,146 @@ fn sample_variance(vals: &[f64]) -> f64 {
 
     let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
     vals.iter().map(|&y| (y - mean).powi(2)).sum::<f64>() / (vals.len() as f64)
+}
+
+/// Configuration for direct [`AdjointObjective`] batch ingestion into a
+/// Kennedy–O'Hagan [`MultiFidelityGek`] surrogate via
+/// [`fit_multi_fidelity_gek_adjoint`].
+#[derive(Clone, Debug)]
+pub struct MultiFidelityGekAdjointOptions {
+    /// Initial low-fidelity covariance kernel.
+    pub low_kernel: GpKernel,
+    /// Initial discrepancy covariance kernel.
+    pub discrepancy_kernel: GpKernel,
+    /// Initial autoregressive correlation scale $\rho$ (default `1.0`).
+    pub initial_rho: f64,
+    /// Low-fidelity value observation noise variance (default `1e-6`).
+    pub low_noise: f64,
+    /// High-fidelity value observation noise variance (default `1e-6`).
+    pub high_noise: f64,
+    /// Gradient observation noise variance (default `1e-5`).
+    pub grad_noise: f64,
+    /// Optional MLE hyperparameter fitting options (`None` keeps explicit kernels
+    /// and `initial_rho`).
+    pub fit_options: Option<MultiFidelityFitOptions>,
+}
+
+impl MultiFidelityGekAdjointOptions {
+    /// Construct options with explicit low-fidelity and discrepancy kernels.
+    #[must_use]
+    pub const fn new(low_kernel: GpKernel, discrepancy_kernel: GpKernel) -> Self {
+        Self {
+            low_kernel,
+            discrepancy_kernel,
+            initial_rho: 1.0,
+            low_noise: 1e-6,
+            high_noise: 1e-6,
+            grad_noise: 1e-5,
+            fit_options: None,
+        }
+    }
+
+    /// Override the initial autoregressive correlation factor $\rho$.
+    #[inline]
+    #[must_use]
+    pub const fn with_initial_rho(mut self, initial_rho: f64) -> Self {
+        self.initial_rho = initial_rho;
+        self
+    }
+
+    /// Override low-fidelity value, high-fidelity value, and gradient noise variances.
+    #[inline]
+    #[must_use]
+    pub const fn with_noises(mut self, low_noise: f64, high_noise: f64, grad_noise: f64) -> Self {
+        self.low_noise = low_noise;
+        self.high_noise = high_noise;
+        self.grad_noise = grad_noise;
+        self
+    }
+
+    /// Enable joint MLE hyperparameter optimization using `fit_options`.
+    #[inline]
+    #[must_use]
+    pub const fn with_mle_options(mut self, fit_options: MultiFidelityFitOptions) -> Self {
+        self.fit_options = Some(fit_options);
+        self
+    }
+}
+
+/// Evaluate low- and high-fidelity design batches directly on two
+/// [`AdjointObjective`]s ($1$ forward + $1$ adjoint solve per site, zero finite
+/// differences) and fit a Kennedy–O'Hagan [`MultiFidelityGek`] surrogate.
+///
+/// Returns `(model, low_stats, high_stats)`.
+///
+/// # Errors
+///
+/// Rejects dimension mismatches between problems/points, non-finite adjoint
+/// evaluations, or Cholesky/MLE fitting failures.
+pub fn fit_multi_fidelity_gek_adjoint<PL, PH>(
+    low_problem: &PL,
+    high_problem: &PH,
+    low_points: &[&[f64]],
+    high_points: &[&[f64]],
+    options: &MultiFidelityGekAdjointOptions,
+) -> Result<(MultiFidelityGek, AdjointEvalStats, AdjointEvalStats)>
+where
+    PL: AdjointObjective + ?Sized,
+    PH: AdjointObjective + ?Sized,
+{
+    let dim = low_problem.dim();
+
+    if high_problem.dim() != dim {
+        return Err(Error::DimensionMismatch {
+            expected: dim,
+            actual: high_problem.dim(),
+        });
+    }
+
+    let (low_vals, low_flat_grads, low_stats) = eval_adjoint_batch(low_problem, low_points)?;
+    let (high_vals, high_flat_grads, high_stats) = eval_adjoint_batch(high_problem, high_points)?;
+
+    let low_grad_refs: Vec<&[f64]> = (0..low_points.len())
+        .map(|i| &low_flat_grads[i * dim..(i + 1) * dim])
+        .collect();
+    let high_grad_refs: Vec<&[f64]> = (0..high_points.len())
+        .map(|i| &high_flat_grads[i * dim..(i + 1) * dim])
+        .collect();
+
+    let low_obs = FidelityObservations::with_gradients(
+        low_points,
+        &low_vals,
+        &low_grad_refs,
+        options.low_noise,
+        options.grad_noise,
+    );
+    let high_obs = FidelityObservations::with_gradients(
+        high_points,
+        &high_vals,
+        &high_grad_refs,
+        options.high_noise,
+        options.grad_noise,
+    );
+
+    let model = match &options.fit_options {
+        Some(fit_opts) => MultiFidelityGek::fit_mle(
+            low_obs,
+            high_obs,
+            options.low_kernel.clone(),
+            options.discrepancy_kernel.clone(),
+            options.initial_rho,
+            *fit_opts,
+        )
+        .map_err(|_| Error::LinearAlgebra("MultiFidelityGek MLE fit failed"))?,
+        None => MultiFidelityGek::fit(
+            low_obs,
+            high_obs,
+            options.low_kernel.clone(),
+            options.discrepancy_kernel.clone(),
+            options.initial_rho,
+        )
+        .map_err(|_| Error::LinearAlgebra("MultiFidelityGek fit failed"))?,
+    };
+
+    Ok((model, low_stats, high_stats))
 }

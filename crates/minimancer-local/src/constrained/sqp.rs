@@ -15,7 +15,10 @@ use broomstick_core::{Elementary as _, Float as _};
 use gemmstone_core::{Executor, MemBuffer, MemStack, Side, StackReq};
 use gemmstone_dense::PivotedLdltWorkspace;
 use gemmstone_matrix::{Col, Mat};
-use minimancer_core::{ConstrainedProblem, Error, Result, StopSignal, TerminationReason};
+use minimancer_core::{
+    AdjointEvalStats, AdjointToConstrainedProblem, ConstrainedProblem, Error,
+    MultiOutputAdjointProblem, Result, StopSignal, TerminationReason,
+};
 
 use super::{
     ConstrainedResult, DenseKktView, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
@@ -124,6 +127,34 @@ impl SqpSolver {
         Self { options }
     }
 
+    /// Solve a [`MultiOutputAdjointProblem`] directly as a constrained nonlinear
+    /// program (`outputs[0]` = objective, next `num_equalities` = $h(x) = 0$,
+    /// remaining `num_inequalities` = $g(x) \le 0$) using exact adjoint
+    /// gradients and Jacobians (zero finite-difference fallback), returning
+    /// exact [`AdjointEvalStats`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects mismatched output counts, invalid starting points, or
+    /// unrecoverable linear algebra failures.
+    pub fn solve_adjoint<P, S>(
+        &self,
+        problem: &P,
+        num_equalities: usize,
+        num_inequalities: usize,
+        x0: &[f64],
+        stop: &S,
+    ) -> Result<(ConstrainedResult, AdjointEvalStats)>
+    where
+        P: MultiOutputAdjointProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        let adapter = AdjointToConstrainedProblem::new(problem, num_equalities, num_inequalities)?;
+        let result = self.solve(&adapter, x0, stop)?;
+
+        Ok((result, adapter.stats()))
+    }
+
     /// Solve a general nonlinear [`ConstrainedProblem`] starting from `x0`.
     ///
     /// # Errors
@@ -164,17 +195,31 @@ impl SqpSolver {
         let mut jh = vec![0.0_f64; m_h * n];
         let mut jg = vec![0.0_f64; m_g * n];
 
-        let mut f_val = eval_obj_grad(problem, &x, &mut grad, &mut eval_count, &mut grad_count)?;
+        let mut f_val = if analytic_derivs {
+            eval_count += 1;
+            grad_count += 1;
+            let f0 = problem.eval_all_values_and_obj_grad(&x, &mut grad, &mut h, &mut g)?;
 
-        if m_h > 0 {
-            problem.eval_equalities(&x, &mut h)?;
-            eval_eq_jac(problem, &x, &mut jh, &mut eval_count)?;
-        }
+            if m_h > 0 || m_g > 0 {
+                problem.eval_constraint_jacobians(&x, &mut jh, &mut jg)?;
+            }
 
-        if m_g > 0 {
-            problem.eval_inequalities(&x, &mut g)?;
-            eval_ineq_jac(problem, &x, &mut jg, &mut eval_count)?;
-        }
+            f0
+        } else {
+            let f0 = eval_obj_grad(problem, &x, &mut grad, &mut eval_count, &mut grad_count)?;
+
+            if m_h > 0 {
+                problem.eval_equalities(&x, &mut h)?;
+                eval_eq_jac(problem, &x, &mut jh, &mut eval_count)?;
+            }
+
+            if m_g > 0 {
+                problem.eval_inequalities(&x, &mut g)?;
+                eval_ineq_jac(problem, &x, &mut jg, &mut eval_count)?;
+            }
+
+            f0
+        };
 
         let mut lambda_h = vec![0.0_f64; m_h];
         let mut lambda_g = vec![0.0_f64; m_g];
@@ -440,29 +485,28 @@ impl SqpSolver {
                     b.project_into(&mut x_trial);
                 }
 
-                // On the full unit step with analytic derivatives, fuse f + grad into a single
-                // callback so accepted full steps avoid a redundant second evaluation.
+                // On the full unit step with analytic derivatives, fuse f + grad + constraints
+                // into a single callback so accepted full steps reuse one forward solve.
                 let use_fused_grad = ls == 0 && analytic_derivs;
                 let obj_res = if use_fused_grad {
                     eval_count += 1;
                     grad_count += 1;
-                    problem.eval_objective_grad(&x_trial, &mut grad_new)
+                    problem.eval_all_values_and_obj_grad(
+                        &x_trial,
+                        &mut grad_new,
+                        &mut h_trial,
+                        &mut g_trial,
+                    )
                 } else {
                     eval_count += 1;
-                    problem.eval_objective(&x_trial)
+                    problem.eval_all_values(&x_trial, &mut h_trial, &mut g_trial)
                 };
 
                 let eval_ok = match obj_res {
                     Ok(fv) if fv.is_finite() => {
                         let grad_ok = !use_fused_grad || grad_new.iter().all(|v| v.is_finite());
-                        let eq_ok =
-                            m_h == 0 || problem.eval_equalities(&x_trial, &mut h_trial).is_ok();
-                        let ineq_ok =
-                            m_g == 0 || problem.eval_inequalities(&x_trial, &mut g_trial).is_ok();
 
                         if grad_ok
-                            && eq_ok
-                            && ineq_ok
                             && h_trial.iter().all(|v| v.is_finite())
                             && g_trial.iter().all(|v| v.is_finite())
                         {
@@ -554,11 +598,11 @@ impl SqpSolver {
                             b.project_into(&mut x_trial);
                         }
 
-                        if let Ok(fv) = problem.eval_objective(&x_trial)
+                        if let Ok(fv) =
+                            problem.eval_all_values(&x_trial, &mut h_trial, &mut g_trial)
                             && fv.is_finite()
-                            && (m_h == 0 || problem.eval_equalities(&x_trial, &mut h_trial).is_ok())
-                            && (m_g == 0
-                                || problem.eval_inequalities(&x_trial, &mut g_trial).is_ok())
+                            && h_trial.iter().all(|v| v.is_finite())
+                            && g_trial.iter().all(|v| v.is_finite())
                         {
                             eval_count += 1;
                             let t_soc = sqp_violation_l1(&h_trial, &g_trial);
@@ -624,12 +668,18 @@ impl SqpSolver {
                 )?;
             }
 
-            if m_h > 0 {
-                eval_eq_jac(problem, &x_trial, &mut jh_new, &mut eval_count)?;
-            }
+            if analytic_derivs {
+                if m_h > 0 || m_g > 0 {
+                    problem.eval_constraint_jacobians(&x_trial, &mut jh_new, &mut jg_new)?;
+                }
+            } else {
+                if m_h > 0 {
+                    eval_eq_jac(problem, &x_trial, &mut jh_new, &mut eval_count)?;
+                }
 
-            if m_g > 0 {
-                eval_ineq_jac(problem, &x_trial, &mut jg_new, &mut eval_count)?;
+                if m_g > 0 {
+                    eval_ineq_jac(problem, &x_trial, &mut jg_new, &mut eval_count)?;
+                }
             }
 
             // Smooth multiplier update.

@@ -9,6 +9,7 @@ mod gek;
 mod mle;
 
 pub use self::gek::IncrementalGek;
+pub(crate) use self::gek::eval_adjoint_batch;
 
 use alloc::vec;
 use alloc::vec::Vec;
