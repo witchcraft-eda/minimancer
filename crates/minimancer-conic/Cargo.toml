@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 readme = "README.md"
-keywords = ["optimization", "qp", "admm", "conic", "sdp", "socp", "no-std"]
+keywords = ["optimization", "qp", "admm", "conic", "sdp"]
 description = "Warm-started sparse ADMM quadratic programming and Clarabel-class homogeneous self-dual conic interior-point solvers (LP, QP, SOCP, SDP with chordal decomposition, and exponential cones)"
 
 [lints]
