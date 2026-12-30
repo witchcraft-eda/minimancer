@@ -13,6 +13,7 @@ pub mod active_subspace;
 pub mod bo;
 pub mod cholesky_inc;
 pub mod high_sigma;
+pub mod mfmc;
 pub mod mobo;
 mod mobo_boxes;
 pub mod multifidelity;
@@ -22,9 +23,11 @@ pub mod qlog_acq;
 pub mod qlog_nehvi;
 pub mod robust_gp;
 pub mod saasbo;
+pub mod screening;
 pub mod surrogate;
 pub mod svgp;
 pub mod turbo_m;
+pub mod warm_start;
 
 pub use acquisition::{
     AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, maximize_acquisition,
@@ -40,6 +43,11 @@ pub use high_sigma::{
     ActiveHighSigmaEstimator, FailureSample, HighSigmaCheckpoint, HighSigmaMethod,
     HighSigmaOptions, HighSigmaReport, HighSigmaScreenWorkspace, OffenderRank,
     StreamingScreenSummary, screen_gp_pool_with_workspace,
+};
+pub use mfmc::{
+    MfmcAllocation, MfmcEstimate, MfmcEstimator, MfmcPilotStats, MfmcQuantileEstimate,
+    MfmcTailEstimate, MlmcEstimate, MlmcEstimator, MlmcLevelStats, MlmcOptions, MlmcSummary,
+    TailControlVariateKind, estimate_pilot_statistics,
 };
 pub use minimancer_core as core;
 pub use mobo::{MoboCheckpoint, MoboOptions, MultiObjectiveBayesianOptimizer};
@@ -65,9 +73,18 @@ pub use robust_gp::{
     StudentTGpOptions,
 };
 pub use saasbo::{SaasBoCheckpoint, SaasBoOptimizer, SaasBoOptions};
+pub use screening::{
+    CornerStats, FailFastCandidateOutcome, MultiStageScreeningPipeline, RankerTelemetry,
+    ScreeningBatchResult, ScreeningTelemetry, StageEval, StageSpec, StageTelemetry,
+    SuccessiveHalvingGate, WorstCornerRanker, WorstCornerRankerOptions,
+};
 pub use surrogate::{
     GpGradPrediction, IncrementalGek, IncrementalGp, JointPosteriorWithGrad, SurrogateModel,
     SurrogateWorkspace,
 };
 pub use svgp::{VariationalGp, VariationalGpOptions};
 pub use turbo_m::{TurboMCheckpoint, TurboMOptimizer, TurboMOptions};
+pub use warm_start::{
+    WarmStartDecision, WarmStartFallbackPolicy, WarmStartFallbackReason, WarmStartMode,
+    WarmStartOptions, WarmStartPredictor, WarmStartTelemetry, WarmStartWorkspace,
+};

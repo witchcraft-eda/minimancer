@@ -24,6 +24,11 @@ use minimancer_core::{
 use minimancer_local::{LbfgsB, LbfgsBOptions, LbfgsBWorkspace};
 
 use crate::bo::{l2_dist_sq, sample_qmc_unit};
+pub use crate::mfmc::{
+    MfmcAllocation, MfmcEstimate, MfmcEstimator, MfmcPilotStats, MfmcQuantileEstimate,
+    MfmcTailEstimate, MlmcEstimate, MlmcEstimator, MlmcLevelStats, MlmcOptions, MlmcSummary,
+    TailControlVariateKind, estimate_pilot_statistics,
+};
 use crate::surrogate::{
     IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace, eval_adjoint_batch,
 };
