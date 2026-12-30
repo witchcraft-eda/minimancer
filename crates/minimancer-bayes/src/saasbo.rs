@@ -238,27 +238,18 @@ impl SaasBoOptimizer {
         //   z[d+1]    = log(variance)     (signal variance)
         //   z[d+2]    = log(noise)        (observation noise variance)
         let p_dim = d + 3;
-        let mut z0 = if self.last_z_map.len() == p_dim {
-            self.last_z_map.clone()
-        } else {
-            let mut z = vec![0.0_f64; p_dim];
-            // Initialize in the sparse regime tau ~ min(alpha, 0.5 / d) so dummy dimensions
-            // start inactive and active dimensions rapidly emerge under LML gradients!
-            let init_tau = (self.options.alpha_global * 0.25)
-                .min(1.0 / (d as f64))
-                .max(1e-4);
-            z[0] = init_tau.ln();
-
-            for j in 0..d {
-                z[1 + j] = 0.0;
-            }
-
-            z[d + 1] = 0.0;
-            z[d + 2] = (1e-2_f64).ln();
-            z
-        };
+        let init_tau = (self.options.alpha_global * 0.25)
+            .min(1.0 / (d as f64))
+            .max(1e-4);
+        let mut z_neutral = vec![0.0_f64; p_dim];
+        z_neutral[0] = init_tau.ln();
+        z_neutral[d + 1] = 0.0;
+        z_neutral[d + 2] = (1e-2_f64).ln();
 
         // 1. Fast L-BFGS-B MAP warm-start on the non-centered SAAS log-posterior!
+        //    Evaluate both a neutral sparse start (preventing early small-n dimension lock-out
+        //    where an active axis is crushed to a flat-gradient local minimum) and a floor-lifted
+        //    warm start from `last_z_map`, keeping whichever reaches higher log-posterior.
         let mut lo = vec![-10.0_f64; p_dim];
         let mut hi = vec![12.0_f64; p_dim];
         lo[0] = -10.0;
@@ -280,6 +271,9 @@ impl SaasBoOptimizer {
             scratch: &scratch_cell,
         };
 
+        let mut z0 = z_neutral.clone();
+        let mut best_map_val = f64::INFINITY;
+
         if self.options.map_warm_start_iters > 0 {
             let lbfgs = LbfgsB::new(LbfgsBOptions {
                 memory: 8,
@@ -289,10 +283,28 @@ impl SaasBoOptimizer {
                 ..LbfgsBOptions::default()
             });
 
-            if let Ok(res) = lbfgs.solve(&map_obj, &z0, &NoStop)
+            if let Ok(res) = lbfgs.solve(&map_obj, &z_neutral, &NoStop)
+                && res.value.is_finite()
                 && res.x.iter().all(|v| v.is_finite())
             {
+                best_map_val = res.value;
                 z0 = res.x;
+            }
+
+            if self.last_z_map.len() == p_dim {
+                let mut z_warm = self.last_z_map.clone();
+
+                for slot in &mut z_warm[1..=d] {
+                    *slot = slot.max(-1.0);
+                }
+
+                if let Ok(res) = lbfgs.solve(&map_obj, &z_warm, &NoStop)
+                    && res.value.is_finite()
+                    && res.value < best_map_val
+                    && res.x.iter().all(|v| v.is_finite())
+                {
+                    z0 = res.x;
+                }
             }
         }
 
