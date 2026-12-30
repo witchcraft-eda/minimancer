@@ -23,6 +23,8 @@ pub use adjoint::{
     LeastSquaresAdjointObjective, MultiOutputAdjointProblem, WeightedAdjointObjective,
 };
 
+#[cfg(feature = "std")]
+pub use ask_tell::run_ask_tell_async;
 #[cfg(feature = "parallel")]
 pub use ask_tell::run_ask_tell_parallel;
 pub use ask_tell::{
@@ -38,9 +40,12 @@ pub use hvp::{
     HessianVectorProduct, IdentityPreconditioner, Preconditioner, SparseToConstrainedHvp,
     eval_fd_hvp_into,
 };
+#[cfg(feature = "parallel")]
+pub use problem::CauldrunBatchObjective;
 pub use problem::{
-    Bounds, ConstrainedProblem, FnGradObjective, FnObjective, LeastSquaresResidual,
-    MultiFidelityObjective, MultiObjective, Objective, SparseConstrainedProblem, SparseEntry,
+    BatchObjective, Bounds, ConstrainedProblem, FnBatchObjective, FnGradObjective, FnObjective,
+    LeastSquaresResidual, MultiFidelityObjective, MultiObjective, Objective, SoaBatchAdapter,
+    SparseConstrainedProblem, SparseEntry, transpose_aos_to_soa,
 };
 pub use rng::CounterRng;
 pub use space::{DesignSpace, ESeries, VariableKind, VariableSpec};

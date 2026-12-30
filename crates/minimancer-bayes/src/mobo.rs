@@ -24,6 +24,10 @@ use minimancer_local::{LbfgsB, LbfgsBOptions, LbfgsBWorkspace};
 
 use crate::bo::{l2_dist_sq, sample_qmc_unit};
 use crate::mobo_boxes::ParetoBoxCache;
+use crate::qlog_acq::generate_normal_qmc;
+use crate::qlog_nehvi::{
+    NdBoxDecomposition, QLogNehviOptions, eval_qlog_ehvi_marginal, eval_qlog_nehvi,
+};
 use crate::surrogate::{IncrementalGp, SurrogateWorkspace};
 
 /// Configuration for [`MultiObjectiveBayesianOptimizer`].
@@ -72,6 +76,8 @@ struct MoboObs {
     point: Vec<f64>,
     objectives: Vec<f64>,
     feasible: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    constraints: Vec<f64>,
 }
 
 /// Complete serializable checkpoint of [`MultiObjectiveBayesianOptimizer`].
@@ -88,12 +94,18 @@ pub struct MoboCheckpoint {
     observations: Vec<MoboObs>,
     pending: Vec<Candidate>,
     obs_since_refit: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    num_constraints: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    qlog_nehvi_options: Option<QLogNehviOptions>,
 }
 
 /// Multi-Objective Bayesian Optimizer using independent ARD GP surrogates per
-/// objective with cached disjoint-box exact analytical `EHVI` (`L-BFGS-B`),
+/// objective and optional inequality constraints $g_c(x) \le 0$, supporting
+/// arbitrary $M \ge 2$ objectives with cached disjoint-box exact analytical
+/// 2D/3D `EHVI` (`L-BFGS-B`), constrained general-$M$ log-space **`qLogNEHVI`**,
 /// rounding-aware mixed-integer/discrete-grid EDA candidate snapping, and
-/// batched `qNEHVI` (Kriging Believer + Owen-Sobol QMC reparameterization).
+/// full async pending-trial conditioning!
 #[derive(Clone, Debug)]
 pub struct MultiObjectiveBayesianOptimizer {
     space: DesignSpace,
@@ -106,21 +118,25 @@ pub struct MultiObjectiveBayesianOptimizer {
     observations: Vec<MoboObs>,
     pending: Vec<Candidate>,
     surrogates: Vec<IncrementalGp>,
+    constraint_surrogates: Vec<IncrementalGp>,
     obs_since_refit: usize,
+    num_constraints: usize,
+    qlog_nehvi_options: Option<QLogNehviOptions>,
 }
 
 impl MultiObjectiveBayesianOptimizer {
-    /// Construct a new [`MultiObjectiveBayesianOptimizer`] for 2D or 3D Pareto fronts.
+    /// Construct a new [`MultiObjectiveBayesianOptimizer`] for any $M \ge 2$
+    /// minimization objectives (`reference_point.len() >= 2`).
     ///
     /// # Errors
     ///
-    /// Rejects `reference_point.len() ∉ {2, 3}` or non-finite reference coordinates.
+    /// Rejects `reference_point.len() < 2` or non-finite reference coordinates.
     pub fn new(space: DesignSpace, options: MoboOptions) -> Result<Self> {
         let m = options.reference_point.len();
 
-        if m != 2 && m != 3 {
+        if m < 2 {
             return Err(Error::InvalidParameter(
-                "MOBO currently supports 2 or 3 objectives (reference_point.len() in {2, 3})",
+                "MOBO requires at least 2 objectives (reference_point.len() >= 2)",
             ));
         }
 
@@ -148,8 +164,27 @@ impl MultiObjectiveBayesianOptimizer {
             observations: Vec::new(),
             pending: Vec::new(),
             surrogates: Vec::new(),
+            constraint_surrogates: Vec::new(),
             obs_since_refit: 0,
+            num_constraints: 0,
+            qlog_nehvi_options: None,
         })
+    }
+
+    /// Configure `num_constraints` inequality constraints $g_c(x) \le 0$ modeled
+    /// by independent feasibility GP surrogates inside constrained **`qLogNEHVI`**.
+    #[must_use]
+    pub const fn with_constraints(mut self, num_constraints: usize) -> Self {
+        self.num_constraints = num_constraints;
+        self
+    }
+
+    /// Explicitly enable and configure log-space stabilized **`qLogNEHVI`**
+    /// (automatically enabled for $M \ge 4$ objectives or when constraints are present).
+    #[must_use]
+    pub const fn with_qlog_nehvi(mut self, options: QLogNehviOptions) -> Self {
+        self.qlog_nehvi_options = Some(options);
+        self
     }
 
     /// Extract all non-dominated feasible objective vectors observed so far.
@@ -210,7 +245,8 @@ impl MultiObjectiveBayesianOptimizer {
         nd
     }
 
-    /// Compute the exact current dominated hypervolume above `options.reference_point`.
+    /// Compute the exact current dominated hypervolume above `options.reference_point`
+    /// for any $M \ge 2$ objectives (`M = 2, 3, 4, ...`).
     ///
     /// # Errors
     ///
@@ -229,7 +265,7 @@ impl MultiObjectiveBayesianOptimizer {
                 [ObjectiveSense::Minimize; 2],
             )
             .map_err(|_| Error::NonFinite)
-        } else {
+        } else if self.options.reference_point.len() == 3 {
             let pts: Vec<[f64; 3]> = front.iter().map(|p| [p[0], p[1], p[2]]).collect();
             hypervolume_3d(
                 &pts,
@@ -241,6 +277,8 @@ impl MultiObjectiveBayesianOptimizer {
                 [ObjectiveSense::Minimize; 3],
             )
             .map_err(|_| Error::NonFinite)
+        } else {
+            NdBoxDecomposition::dominated_hypervolume(&front, &self.options.reference_point)
         }
     }
 
@@ -302,8 +340,220 @@ impl MultiObjectiveBayesianOptimizer {
             self.surrogates.push(gp);
         }
 
+        // Fit independent constraint-feasibility GP surrogates g_c(x) <= 0 when configured.
+        let prev_con_kernels: Vec<GpKernel> = self
+            .constraint_surrogates
+            .iter()
+            .map(|gp| gp.kernel().clone())
+            .collect();
+        self.constraint_surrogates.clear();
+
+        for c in 0..self.num_constraints {
+            let c_vals: Vec<f64> = self
+                .observations
+                .iter()
+                .map(|o| o.constraints.get(c).copied().unwrap_or(0.0))
+                .collect();
+            let init_ck = prev_con_kernels.get(c).cloned().unwrap_or_else(|| {
+                let mean = c_vals.iter().sum::<f64>() / (n as f64);
+                let var = (c_vals.iter().map(|&y| (y - mean).powi(2)).sum::<f64>() / (n as f64))
+                    .clamp(1e-4, 1e6);
+
+                if dim <= 12 {
+                    GpKernel::ArdMatern52 {
+                        length_scales: vec![0.4; dim],
+                        variance: var,
+                    }
+                } else {
+                    GpKernel::Matern52 {
+                        length_scale: 0.5,
+                        variance: var,
+                    }
+                }
+            });
+
+            let c_gp = IncrementalGp::fit_mle(
+                &pts,
+                &c_vals,
+                init_ck,
+                self.options.noise_variance.max(1e-6),
+                fit_opts,
+                reserve,
+            )?;
+            self.constraint_surrogates.push(c_gp);
+        }
+
         self.obs_since_refit = 0;
         Ok(())
+    }
+
+    fn select_qlog_nehvi_candidate(
+        &mut self,
+        fantasy_surrogates: &[IncrementalGp],
+        fantasy_cons: &[IncrementalGp],
+        base_boxes: &NdBoxDecomposition,
+        fantasy_boxes: &NdBoxDecomposition,
+        pending_units: &[Vec<f64>],
+        avoid: &[Vec<f64>],
+    ) -> Result<Vec<f64>> {
+        let dim = self.space.dim();
+        let m = self.options.reference_point.len();
+        let n_cons = fantasy_cons.len();
+        let has_discrete = self.space.has_discrete();
+        let n_screen = self.options.num_screen_samples.max(64);
+        let seed = self.rng.next_u64();
+        let qlog_opts = self.qlog_nehvi_options.unwrap_or_else(|| QLogNehviOptions {
+            mc_samples: self.options.qnehvi_mc_samples.max(32),
+            seed,
+            ..QLogNehviOptions::default()
+        });
+        let screen_mc = qlog_opts.mc_samples.clamp(16, 32);
+        let z_screen = generate_normal_qmc(m + n_cons, screen_mc, seed.wrapping_add(11));
+
+        let mut ws = SurrogateWorkspace::with_capacity(
+            self.observations.len() + pending_units.len() + 16,
+            dim,
+        );
+        let mut raw_pt = vec![0.0_f64; dim];
+        let mut pt = vec![0.0_f64; dim];
+        let mut phys_buf = vec![0.0_f64; dim];
+        let mut obj_means = vec![0.0_f64; m];
+        let mut obj_stds = vec![0.0_f64; m];
+        let mut con_means = vec![0.0_f64; n_cons];
+        let mut con_stds = vec![0.0_f64; n_cons];
+        let mut qmc = if dim <= 1024 {
+            OwenSobol::new(dim, seed).ok()
+        } else {
+            None
+        };
+
+        let mut scored: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n_screen);
+
+        for idx in 0..n_screen {
+            if let Some(ref mut seq) = qmc {
+                let _ = seq.next_into(&mut raw_pt);
+            } else {
+                for (j, slot) in raw_pt.iter_mut().enumerate().take(dim) {
+                    *slot = self.rng.uniform_at(idx as u64, j as u64);
+                }
+            }
+
+            if has_discrete {
+                if self
+                    .space
+                    .snap_unit_into(&raw_pt, &mut pt, &mut phys_buf)
+                    .is_err()
+                {
+                    continue;
+                }
+            } else {
+                pt.copy_from_slice(&raw_pt);
+            }
+
+            let mut ok = true;
+
+            for k in 0..m {
+                if let Ok(p) = fantasy_surrogates[k].predict_with_workspace(&pt, &mut ws) {
+                    obj_means[k] = p.mean;
+                    obj_stds[k] = p.std_dev;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if !ok {
+                continue;
+            }
+
+            for c in 0..n_cons {
+                if let Ok(p) = fantasy_cons[c].predict_with_workspace(&pt, &mut ws) {
+                    con_means[c] = p.mean;
+                    con_stds[c] = p.std_dev;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if !ok {
+                continue;
+            }
+
+            let score = eval_qlog_ehvi_marginal(
+                fantasy_boxes,
+                &obj_means,
+                &obj_stds,
+                &con_means,
+                &con_stds,
+                &z_screen,
+                screen_mc,
+                qlog_opts.tau_relu,
+                qlog_opts.tau_feas,
+            );
+
+            if score.is_finite() {
+                scored.push((pt.clone(), score));
+            }
+        }
+
+        if scored.is_empty() {
+            return Ok(vec![0.5; dim]);
+        }
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let is_dup = |u: &[f64]| -> bool {
+            self.observations
+                .iter()
+                .map(|o| o.unit.as_slice())
+                .chain(self.pending.iter().map(|c| c.unit_point.as_slice()))
+                .chain(avoid.iter().map(Vec::as_slice))
+                .any(|existing| l2_dist_sq(existing, u) < 1e-9)
+        };
+
+        let top_pool: Vec<&Vec<f64>> = scored
+            .iter()
+            .filter(|(u, _)| !is_dup(u))
+            .take(12)
+            .map(|(u, _)| u)
+            .collect();
+
+        if top_pool.is_empty() {
+            let mut u = scored[0].0.clone();
+
+            for slot in &mut u {
+                *slot = (*slot + 0.04 * self.rng.next_normal()).clamp(0.0, 1.0);
+            }
+
+            return Ok(u);
+        }
+
+        // Re-rank top unseen candidates using exact joint constrained log-space qLogNEHVI
+        // conditioned on ALL currently active pending trials (if any)!
+        let mut best_u = top_pool[0].clone();
+        let mut best_val = f64::NEG_INFINITY;
+        let pend_refs: Vec<&[f64]> = pending_units.iter().map(Vec::as_slice).collect();
+        let mut eval_opts = qlog_opts;
+        eval_opts.seed = seed.wrapping_add(29);
+
+        for cand_u in top_pool {
+            if let Ok(qval) = eval_qlog_nehvi(
+                &self.surrogates,
+                &self.constraint_surrogates,
+                base_boxes,
+                &[cand_u.as_slice()],
+                &pend_refs,
+                eval_opts,
+            ) && qval.is_finite()
+                && qval > best_val
+            {
+                best_val = qval;
+                best_u = cand_u.clone();
+            }
+        }
+
+        Ok(best_u)
     }
 
     fn select_ehvi_candidate(&mut self, ctx: EhviSelectCtx<'_>) -> Result<Vec<f64>> {
@@ -702,35 +952,132 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
         }
 
         let m = self.options.reference_point.len();
+        let use_qlog_nehvi =
+            m >= 4 || self.num_constraints > 0 || self.qlog_nehvi_options.is_some();
+        let total_cap = self.observations.len() + self.pending.len() + batch_size + 16;
+
         let mut fantasy_surrogates = self.surrogates.clone();
+        let mut fantasy_cons = self.constraint_surrogates.clone();
+
+        for gp in &mut fantasy_surrogates {
+            gp.reserve_capacity(total_cap);
+        }
+
+        for cgp in &mut fantasy_cons {
+            cgp.reserve_capacity(total_cap);
+        }
+
         // Keep base_front (true observed front) strictly separate from fantasy_front!
         let base_front = self.pareto_objectives();
-        let base_box_cache = ParetoBoxCache::build(&base_front, &self.options.reference_point);
+        let base_box_cache = if !use_qlog_nehvi {
+            Some(ParetoBoxCache::build(
+                &base_front,
+                &self.options.reference_point,
+            ))
+        } else {
+            None
+        };
+        let base_nd_boxes = if use_qlog_nehvi {
+            Some(NdBoxDecomposition::build(
+                &base_front,
+                &self.options.reference_point,
+            )?)
+        } else {
+            None
+        };
+
         let mut fantasy_front = base_front;
-        let mut pending_means: Vec<Vec<f64>> = Vec::new();
-        let mut pending_stds: Vec<Vec<f64>> = Vec::new();
+        let mut pending_means: Vec<Vec<f64>> = Vec::with_capacity(self.pending.len() + batch_size);
+        let mut pending_stds: Vec<Vec<f64>> = Vec::with_capacity(self.pending.len() + batch_size);
+        let mut pending_units: Vec<Vec<f64>> = Vec::with_capacity(self.pending.len() + batch_size);
         let mut avoid: Vec<Vec<f64>> = out.iter().map(|c| c.unit_point.clone()).collect();
-        let mut ws = SurrogateWorkspace::with_capacity(
-            self.observations.len() + batch_size + 8,
-            self.space.dim(),
-        );
+        let mut ws = SurrogateWorkspace::with_capacity(total_cap, self.space.dim());
+
+        // Condition ALL fantasy surrogates, constraint surrogates, fantasy front, and
+        // joint qNEHVI/qLogNEHVI pending sets on EVERY currently active `self.pending`
+        // trial BEFORE selecting new candidates (eliminates async worker duplicates!).
+        if !fantasy_surrogates.is_empty() {
+            for pend in &self.pending {
+                let pu = &pend.unit_point;
+                let near_seen = self
+                    .observations
+                    .iter()
+                    .map(|o| o.unit.as_slice())
+                    .chain(pending_units.iter().map(Vec::as_slice))
+                    .any(|existing| l2_dist_sq(existing, pu) < 1e-12);
+
+                if near_seen {
+                    continue;
+                }
+
+                let mut base_mean = vec![0.0_f64; m];
+                let mut base_std = vec![0.0_f64; m];
+                let mut f_mean = vec![0.0_f64; m];
+
+                for k in 0..m {
+                    if let Ok(bp) = self.surrogates[k].predict_with_workspace(pu, &mut ws) {
+                        base_mean[k] = bp.mean;
+                        base_std[k] = bp.std_dev;
+                    }
+
+                    if let Ok(fp) = fantasy_surrogates[k].predict_with_workspace(pu, &mut ws) {
+                        f_mean[k] = fp.mean;
+                        let _ = fantasy_surrogates[k].append_observation(pu, fp.mean, &mut ws);
+                    }
+                }
+
+                for cgp in &mut fantasy_cons {
+                    if let Ok(cp) = cgp.predict_with_workspace(pu, &mut ws) {
+                        let _ = cgp.append_observation(pu, cp.mean, &mut ws);
+                    }
+                }
+
+                fantasy_front.push(f_mean);
+                pending_means.push(base_mean);
+                pending_stds.push(base_std);
+                pending_units.push(pu.clone());
+            }
+        }
 
         while out.len() < batch_size {
             let raw_cand_u = if !fantasy_surrogates.is_empty() {
-                let fantasy_box_cache = if pending_means.is_empty() {
-                    base_box_cache.clone()
-                } else {
-                    ParetoBoxCache::build(&fantasy_front, &self.options.reference_point)
-                };
+                if use_qlog_nehvi {
+                    let Some(ref base_nd) = base_nd_boxes else {
+                        return Err(Error::InvalidParameter("missing base NdBoxDecomposition"));
+                    };
+                    let fantasy_nd = if pending_units.is_empty() {
+                        base_nd.clone()
+                    } else {
+                        NdBoxDecomposition::build(&fantasy_front, &self.options.reference_point)?
+                    };
 
-                self.select_ehvi_candidate(EhviSelectCtx {
-                    fantasy_surrogates: &fantasy_surrogates,
-                    fantasy_box_cache: &fantasy_box_cache,
-                    base_box_cache: &base_box_cache,
-                    pending_means: &pending_means,
-                    pending_stds: &pending_stds,
-                    avoid: &avoid,
-                })?
+                    self.select_qlog_nehvi_candidate(
+                        &fantasy_surrogates,
+                        &fantasy_cons,
+                        base_nd,
+                        &fantasy_nd,
+                        &pending_units,
+                        &avoid,
+                    )?
+                } else {
+                    let Some(ref base_cache) = base_box_cache else {
+                        return Err(Error::InvalidParameter("missing base ParetoBoxCache"));
+                    };
+                    let fantasy_box_cache = if pending_means.is_empty() {
+                        base_cache.clone()
+                    } else {
+                        ParetoBoxCache::build(&fantasy_front, &self.options.reference_point)
+                    };
+
+                    self.select_ehvi_candidate(EhviSelectCtx {
+                        fantasy_surrogates: &fantasy_surrogates,
+                        fantasy_box_cache: &fantasy_box_cache,
+                        base_box_cache: base_cache,
+                        pending_means: &pending_means,
+                        pending_stds: &pending_stds,
+                        avoid: &avoid,
+                    })?
+                }
             } else {
                 let mut u = vec![0.0_f64; self.space.dim()];
 
@@ -750,7 +1097,7 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
 
             if out.len() + 1 < batch_size && !fantasy_surrogates.is_empty() {
                 // Record true-surrogate marginal (mean, std) for joint qNEHVI re-ranking,
-                // while updating fantasy_surrogates + fantasy_front for diverse sequential proposals!
+                // while updating fantasy_surrogates + fantasy_cons + fantasy_front for diverse proposals!
                 let mut base_mean = vec![0.0_f64; m];
                 let mut base_std = vec![0.0_f64; m];
                 let mut f_mean = vec![0.0_f64; m];
@@ -767,9 +1114,16 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
                     }
                 }
 
+                for cgp in &mut fantasy_cons {
+                    if let Ok(cp) = cgp.predict_with_workspace(&cand_u, &mut ws) {
+                        let _ = cgp.append_observation(&cand_u, cp.mean, &mut ws);
+                    }
+                }
+
                 fantasy_front.push(f_mean);
                 pending_means.push(base_mean);
                 pending_stds.push(base_std);
+                pending_units.push(cand_u.clone());
             }
 
             let id = self.next_id;
@@ -820,6 +1174,7 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
                 point: cand.point,
                 objectives: ev.objectives.clone(),
                 feasible: ev.is_feasible(),
+                constraints: ev.constraints.clone(),
             };
 
             if !self.surrogates.is_empty()
@@ -834,6 +1189,17 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
                     {
                         ok = false;
                         break;
+                    }
+                }
+
+                if ok {
+                    for (c, cgp) in self.constraint_surrogates.iter_mut().enumerate() {
+                        let cv = obs.constraints.get(c).copied().unwrap_or(0.0);
+
+                        if cgp.append_observation(&obs.unit, cv, &mut ws).is_err() {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
 
@@ -905,6 +1271,8 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
             observations: self.observations.clone(),
             pending: self.pending.clone(),
             obs_since_refit: self.obs_since_refit,
+            num_constraints: self.num_constraints,
+            qlog_nehvi_options: self.qlog_nehvi_options,
         }
     }
 
@@ -920,7 +1288,10 @@ impl AskTellSolver for MultiObjectiveBayesianOptimizer {
             observations: cp.observations,
             pending: cp.pending,
             surrogates: Vec::new(),
+            constraint_surrogates: Vec::new(),
             obs_since_refit: cp.obs_since_refit,
+            num_constraints: cp.num_constraints,
+            qlog_nehvi_options: cp.qlog_nehvi_options,
         };
 
         if solver.observations.len() >= 2 && solver.init_queue.is_empty() {

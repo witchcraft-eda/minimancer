@@ -501,3 +501,203 @@ where
         best
     }))
 }
+
+/// Drive any [`AskTellSolver`] asynchronously across `num_workers` concurrent
+/// threads without batch barriers (straggler-free execution!).
+///
+/// Immediately dispatches a fresh pending-aware trial via `solver.ask(1)` the
+/// instant ANY worker finishes and reports its [`TrialEvaluation`] via
+/// `solver.tell(&[eval])`, keeping all workers continuously saturated even
+/// under heavy heterogeneous evaluation latencies.
+///
+/// # Errors
+///
+/// Propagates solver `ask`/`tell` errors or returns [`crate::Error::InvalidParameter`]
+/// when `num_workers == 0`.
+#[cfg(feature = "std")]
+pub fn run_ask_tell_async<S, E, F>(
+    solver: &mut S,
+    num_workers: usize,
+    budget: EvalBudget,
+    stop: &E,
+    evaluate: F,
+) -> Result<Option<BestSolution>>
+where
+    S: AskTellSolver,
+    E: StopSignal + Sync + ?Sized,
+    F: Fn(&Candidate) -> TrialEvaluation + Sync,
+{
+    if num_workers == 0 {
+        return Err(crate::Error::InvalidParameter(
+            "async num_workers must be >= 1",
+        ));
+    }
+
+    let mut final_reason = None;
+    let mut dispatched_total = solver.evaluations();
+
+    std::thread::scope(|scope| -> Result<()> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, TrialEvaluation)>();
+        let mut job_txs: Vec<Option<std::sync::mpsc::Sender<Candidate>>> =
+            Vec::with_capacity(num_workers);
+
+        for worker_id in 0..num_workers {
+            let (jtx, jrx) = std::sync::mpsc::channel::<Candidate>();
+            let dtx = done_tx.clone();
+            let eval_ref = &evaluate;
+
+            scope.spawn(move || {
+                while let Ok(cand) = jrx.recv() {
+                    stop.wait_if_paused();
+
+                    let ev = if stop.is_cancelled() {
+                        TrialEvaluation::failed(cand.id)
+                    } else {
+                        eval_ref(&cand)
+                    };
+
+                    if dtx.send((worker_id, ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            job_txs.push(Some(jtx));
+        }
+
+        drop(done_tx);
+
+        let mut in_flight = 0_usize;
+
+        // Helper closure-equivalent loop to saturate idle workers immediately.
+        let mut idle_workers: Vec<usize> = (0..num_workers).rev().collect();
+
+        let can_dispatch = |solver: &S, dispatched: usize| -> bool {
+            if solver.is_finished() || stop.is_cancelled() {
+                return false;
+            }
+
+            if budget.is_exhausted(
+                solver.evaluations(),
+                solver.iterations(),
+                solver.total_cost(),
+            ) {
+                return false;
+            }
+
+            if let Some(limit) = budget.max_evaluations
+                && dispatched >= limit
+            {
+                return false;
+            }
+
+            if let Some(best) = solver.best()
+                && budget.target_reached(best.feasible, best.scalar_value())
+            {
+                return false;
+            }
+
+            true
+        };
+
+        // Initial fill: issue pending-aware 1-at-a-time proposals so every worker
+        // immediately conditions on all previously dispatched in-flight trials!
+        while let Some(worker_id) = idle_workers.pop() {
+            stop.wait_if_paused();
+
+            if !can_dispatch(solver, dispatched_total) {
+                idle_workers.push(worker_id);
+                break;
+            }
+
+            let cands = solver.ask(1)?;
+
+            let Some(cand) = cands.into_iter().next() else {
+                idle_workers.push(worker_id);
+                break;
+            };
+
+            if let Some(ref tx) = job_txs[worker_id]
+                && tx.send(cand).is_ok()
+            {
+                in_flight += 1;
+                dispatched_total += 1;
+            }
+        }
+
+        // Event-driven straggler-free completion + immediate re-dispatch loop!
+        while in_flight > 0 {
+            let Ok((worker_id, ev)) = done_rx.recv() else {
+                break;
+            };
+
+            in_flight -= 1;
+
+            let was_cancelled = stop.is_cancelled();
+
+            if !was_cancelled || ev.status != TrialStatus::Failed || !ev.objectives.is_empty() {
+                solver.tell(&[ev])?;
+            }
+
+            if was_cancelled {
+                final_reason = Some(TerminationReason::Cancelled);
+                continue;
+            }
+
+            if let Some(best) = solver.best()
+                && budget.target_reached(best.feasible, best.scalar_value())
+            {
+                final_reason = Some(TerminationReason::TargetReached);
+                continue;
+            }
+
+            if budget.is_exhausted(
+                solver.evaluations(),
+                solver.iterations(),
+                solver.total_cost(),
+            ) {
+                final_reason = Some(TerminationReason::BudgetExhausted);
+                continue;
+            }
+
+            if can_dispatch(solver, dispatched_total) {
+                let cands = solver.ask(1)?;
+
+                if let Some(cand) = cands.into_iter().next()
+                    && let Some(ref tx) = job_txs[worker_id]
+                    && tx.send(cand).is_ok()
+                {
+                    in_flight += 1;
+                    dispatched_total += 1;
+                }
+            }
+        }
+
+        // Close worker channels cleanly so scoped threads join immediately.
+        for slot in &mut job_txs {
+            *slot = None;
+        }
+
+        Ok(())
+    })?;
+
+    if final_reason.is_none() {
+        if stop.is_cancelled() {
+            final_reason = Some(TerminationReason::Cancelled);
+        } else if budget.is_exhausted(
+            solver.evaluations(),
+            solver.iterations(),
+            solver.total_cost(),
+        ) {
+            final_reason = Some(TerminationReason::BudgetExhausted);
+        }
+    }
+
+    Ok(solver.best().map(|mut best| {
+        if let Some(reason) = final_reason.or_else(|| solver.termination_reason()) {
+            best.termination = reason;
+        }
+
+        best
+    }))
+}

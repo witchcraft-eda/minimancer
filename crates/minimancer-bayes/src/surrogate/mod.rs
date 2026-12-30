@@ -11,6 +11,7 @@ mod mle;
 pub use self::gek::IncrementalGek;
 pub(crate) use self::gek::eval_adjoint_batch;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -21,6 +22,7 @@ use broomstick_interpolation::{GpFitOptions, GpKernel, GpPrediction, GpPredictio
 use minimancer_core::{Error, Result};
 
 use crate::cholesky_inc::IncrementalCholesky;
+use crate::nystrom::NystromGp;
 
 pub(crate) const SQRT_3: f64 = 1.732_050_807_568_877_2;
 pub(crate) const SQRT_5: f64 = 2.236_067_977_499_79;
@@ -79,6 +81,7 @@ pub struct SurrogateWorkspace {
     pub(super) block: Vec<f64>,
     pub(super) gek_rows: Vec<f64>,
     pub(super) r2_base: Vec<f64>,
+    pub(crate) u_proj: Vec<f64>,
 }
 
 impl SurrogateWorkspace {
@@ -103,6 +106,7 @@ impl SurrogateWorkspace {
             block: vec![0.0_f64; s * s],
             gek_rows: vec![0.0_f64; s * max_obs],
             r2_base: vec![0.0_f64; max_obs],
+            u_proj: Vec::new(),
         }
     }
 
@@ -176,7 +180,16 @@ impl SurrogateWorkspace {
     }
 
     #[inline]
-    pub(super) fn ensure_dim(&mut self, dim: usize) {
+    pub(crate) fn ensure_u_proj(&mut self, rank: usize) {
+        let need = rank.max(1);
+
+        if self.u_proj.len() < need {
+            self.u_proj.resize(need, 0.0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_dim(&mut self, dim: usize) {
         if self.mean_grad.len() < dim {
             self.mean_grad.resize(dim, 0.0);
         }
@@ -404,6 +417,25 @@ pub(crate) fn kernel_length_scale_at(kernel: &GpKernel, axis: usize) -> f64 {
         | GpKernel::ArdMatern32 { length_scales, .. }
         | GpKernel::ArdMatern52 { length_scales, .. } => length_scales[axis],
     }
+}
+
+/// Joint posterior mean, full $q \times q$ covariance, and spatial derivatives
+/// evaluated at a batch of $q$ query points $X_q = [x_1, \dots, x_q]$.
+#[derive(Clone, Debug)]
+pub struct JointPosteriorWithGrad {
+    /// Batch size $q$.
+    pub q: usize,
+    /// Input dimensionality $d$.
+    pub dim: usize,
+    /// Joint posterior mean vector $\boldsymbol{\mu} \in \mathbb{R}^q$.
+    pub mean: Vec<f64>,
+    /// Row-major symmetric $q \times q$ posterior covariance $\Sigma_{q \times q}$.
+    pub cov: Vec<f64>,
+    /// Row-major $q \times d$ gradient $\partial \mu_a / \partial x_{a, j}$ (`a * dim + j`).
+    pub d_mean: Vec<f64>,
+    /// Row-major $q \times q \times d$ partial derivative $\partial \Sigma_{a, b} / \partial x_{a, j}$
+    /// indexed as `(a * q + b) * dim + j`.
+    pub d_cov_self: Vec<f64>,
 }
 
 /// Gaussian Process surrogate combining direct analytical-LML hyperparameter fitting
@@ -637,6 +669,283 @@ impl IncrementalGp {
     #[must_use]
     pub const fn noise_variance(&self) -> f64 {
         self.noise_variance
+    }
+
+    /// Prior constant mean $\bar{y}$ subtracted before GP fitting.
+    #[inline]
+    #[must_use]
+    pub const fn prior_mean(&self) -> f64 {
+        self.prior_mean
+    }
+
+    /// Flattened row-major `n * dim` training points.
+    #[inline]
+    #[must_use]
+    pub fn points(&self) -> &[f64] {
+        &self.points
+    }
+
+    /// Centered training targets `y_i - prior_mean` of length `n`.
+    #[inline]
+    #[must_use]
+    pub fn centered_y(&self) -> &[f64] {
+        &self.centered_y
+    }
+
+    /// Dual weights $\boldsymbol{\alpha} = (K + \sigma_n^2 I)^{-1}(\mathbf{y} - \bar{y})$.
+    #[inline]
+    #[must_use]
+    pub fn alpha(&self) -> &[f64] {
+        &self.alpha
+    }
+
+    /// Borrow the underlying incremental Cholesky factor $L$ ($L L^\top = K + \sigma_n^2 I$).
+    #[inline]
+    #[must_use]
+    pub const fn cholesky(&self) -> &IncrementalCholesky {
+        &self.chol
+    }
+
+    /// Ensure internal storage can accommodate at least `min_cap` observations
+    /// without reallocating during fantasy or incremental appends.
+    pub fn reserve_capacity(&mut self, min_cap: usize) {
+        self.chol.reserve(min_cap);
+
+        if self.points.capacity() < min_cap * self.dim {
+            self.points.reserve(min_cap * self.dim - self.points.len());
+        }
+
+        if self.centered_y.capacity() < min_cap {
+            self.centered_y.reserve(min_cap - self.centered_y.len());
+        }
+
+        if self.alpha.capacity() < min_cap {
+            self.alpha.reserve(min_cap - self.alpha.len());
+        }
+    }
+
+    /// Compute the exact joint posterior mean $\boldsymbol{\mu} \in \mathbb{R}^q$
+    /// and full symmetric $q \times q$ posterior covariance matrix
+    /// $\Sigma_{q \times q} = K_{qq} - K_{qN}(K_{NN} + \sigma_n^2 I)^{-1} K_{Nq}$
+    /// for a batch of $q$ query points `xs`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty query batches, mismatched dimensions, or triangular solve failures.
+    pub fn posterior_joint(&self, xs: &[&[f64]]) -> Result<(Vec<f64>, Vec<f64>)> {
+        let q = xs.len();
+        let d = self.dim;
+        let n = self.chol.len();
+
+        if q == 0 {
+            return Err(Error::InvalidParameter("posterior_joint requires q >= 1"));
+        }
+
+        for &x in xs {
+            if x.len() != d {
+                return Err(Error::DimensionMismatch {
+                    expected: d,
+                    actual: x.len(),
+                });
+            }
+
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(Error::NonFinite);
+            }
+        }
+
+        let mut mean = vec![self.prior_mean; q];
+        let mut v_mat = vec![0.0_f64; q * n];
+        let mut k_buf = vec![0.0_f64; n];
+
+        for a in 0..q {
+            let xa = xs[a];
+            let mut m_a = self.prior_mean;
+
+            for i in 0..n {
+                let pi = &self.points[i * d..(i + 1) * d];
+                let k = eval_kernel_fast(self.family, self.variance, &self.inv_l2, xa, pi);
+                k_buf[i] = k;
+                m_a += k * self.alpha[i];
+            }
+
+            mean[a] = m_a;
+            self.chol
+                .solve_lower(&k_buf, &mut v_mat[a * n..(a + 1) * n])?;
+        }
+
+        let mut cov = vec![0.0_f64; q * q];
+
+        for a in 0..q {
+            let va = &v_mat[a * n..(a + 1) * n];
+
+            for b in 0..=a {
+                let vb = &v_mat[b * n..(b + 1) * n];
+                let k_ab = if a == b {
+                    self.variance
+                } else {
+                    eval_kernel_fast(self.family, self.variance, &self.inv_l2, xs[a], xs[b])
+                };
+
+                let mut dot_v = 0.0_f64;
+
+                for i in 0..n {
+                    dot_v += va[i] * vb[i];
+                }
+
+                let mut c = k_ab - dot_v;
+
+                if a == b {
+                    c = c.max(0.0);
+                }
+
+                cov[a * q + b] = c;
+                cov[b * q + a] = c;
+            }
+        }
+
+        Ok((mean, cov))
+    }
+
+    /// Compute the exact joint posterior $(\boldsymbol{\mu}, \Sigma_{q \times q})$
+    /// together with exact analytical spatial derivatives $\partial \mu_a / \partial x_a$
+    /// and $\partial \Sigma_{a, b} / \partial x_a$ for reverse-mode joint QMC acquisitions!
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty query batches, mismatched dimensions, or triangular solve failures.
+    pub fn posterior_joint_with_grad(&self, xs: &[&[f64]]) -> Result<JointPosteriorWithGrad> {
+        let q = xs.len();
+        let d = self.dim;
+        let n = self.chol.len();
+
+        if q == 0 {
+            return Err(Error::InvalidParameter(
+                "posterior_joint_with_grad requires q >= 1",
+            ));
+        }
+
+        for &x in xs {
+            if x.len() != d {
+                return Err(Error::DimensionMismatch {
+                    expected: d,
+                    actual: x.len(),
+                });
+            }
+
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(Error::NonFinite);
+            }
+        }
+
+        let mut mean = vec![self.prior_mean; q];
+        let mut d_mean = vec![0.0_f64; q * d];
+        let mut v_mat = vec![0.0_f64; q * n];
+        let mut kinv_k_mat = vec![0.0_f64; q * n];
+        let mut dk_mat = vec![0.0_f64; q * n * d];
+        let mut k_buf = vec![0.0_f64; n];
+
+        for a in 0..q {
+            let xa = xs[a];
+            let mut m_a = self.prior_mean;
+            let dm_a = &mut d_mean[a * d..(a + 1) * d];
+
+            for i in 0..n {
+                let pi = &self.points[i * d..(i + 1) * d];
+                let gk = &mut dk_mat[(a * n + i) * d..(a * n + i + 1) * d];
+                let k = eval_kernel_with_grad_a_fast(
+                    self.family,
+                    self.variance,
+                    &self.inv_l2,
+                    xa,
+                    pi,
+                    gk,
+                );
+                let ai = self.alpha[i];
+                k_buf[i] = k;
+                m_a += k * ai;
+
+                for axis in 0..d {
+                    dm_a[axis] += gk[axis] * ai;
+                }
+            }
+
+            mean[a] = m_a;
+            self.chol
+                .solve_lower(&k_buf, &mut v_mat[a * n..(a + 1) * n])?;
+            self.chol.solve_upper_t(
+                &v_mat[a * n..(a + 1) * n],
+                &mut kinv_k_mat[a * n..(a + 1) * n],
+            )?;
+        }
+
+        let mut cov = vec![0.0_f64; q * q];
+        let mut d_cov_self = vec![0.0_f64; q * q * d];
+        let mut grad_ab = vec![0.0_f64; d];
+
+        for a in 0..q {
+            let va = &v_mat[a * n..(a + 1) * n];
+
+            for b in 0..q {
+                let vb = &v_mat[b * n..(b + 1) * n];
+                let kinv_kb = &kinv_k_mat[b * n..(b + 1) * n];
+                let dc = &mut d_cov_self[(a * q + b) * d..(a * q + b + 1) * d];
+
+                if a == b {
+                    let mut dot_v = 0.0_f64;
+
+                    for &val in va.iter().take(n) {
+                        dot_v += val * val;
+                    }
+
+                    cov[a * q + a] = (self.variance - dot_v).max(0.0);
+
+                    for i in 0..n {
+                        let coeff = -2.0 * kinv_kb[i];
+                        let gk = &dk_mat[(a * n + i) * d..(a * n + i + 1) * d];
+
+                        for axis in 0..d {
+                            dc[axis] += coeff * gk[axis];
+                        }
+                    }
+                } else {
+                    let k_ab = eval_kernel_with_grad_a_fast(
+                        self.family,
+                        self.variance,
+                        &self.inv_l2,
+                        xs[a],
+                        xs[b],
+                        &mut grad_ab,
+                    );
+                    let mut dot_v = 0.0_f64;
+
+                    for i in 0..n {
+                        dot_v += va[i] * vb[i];
+                    }
+
+                    cov[a * q + b] = k_ab - dot_v;
+                    dc.copy_from_slice(&grad_ab);
+
+                    for i in 0..n {
+                        let coeff = -kinv_kb[i];
+                        let gk = &dk_mat[(a * n + i) * d..(a * n + i + 1) * d];
+
+                        for axis in 0..d {
+                            dc[axis] += coeff * gk[axis];
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(JointPosteriorWithGrad {
+            q,
+            dim: d,
+            mean,
+            cov,
+            d_mean,
+            d_cov_self,
+        })
     }
 
     /// Append a single observation `(x, y)` in strictly $O(N^2)$ flops using
@@ -1117,7 +1426,7 @@ impl IncrementalGp {
     }
 }
 
-/// Unified GP / GEK surrogate wrapper used inside Bayesian optimization loops.
+/// Unified GP / GEK / Nyström surrogate wrapper used inside Bayesian optimization loops.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SurrogateModel {
@@ -1125,6 +1434,8 @@ pub enum SurrogateModel {
     Gp(IncrementalGp),
     /// Gradient-Enhanced Kriging (`GEK`) with $O((N d)^2)$ incremental block updates.
     Gek(IncrementalGek),
+    /// Large-$N$ Randomized / Landmark Nyström PCG Gaussian Process (`NystromGp`).
+    Nystrom(Box<NystromGp>),
 }
 
 impl SurrogateModel {
@@ -1141,11 +1452,12 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.predict_mean_with_workspace(x, ws),
             Self::Gek(gek) => gek.predict_mean_with_workspace(x, ws),
+            Self::Nystrom(ngp) => ngp.predict_mean_with_surrogate_workspace(x, ws),
         }
     }
 
     /// Evaluate 8 posterior means at once using blocked training-site traversal (GP)
-    /// or sequential workspace evaluation (GEK).
+    /// or sequential workspace evaluation (GEK / Nyström).
     ///
     /// # Errors
     ///
@@ -1170,6 +1482,16 @@ impl SurrogateModel {
 
                 Ok(())
             }
+            Self::Nystrom(ngp) => {
+                for (q, slot) in means_out.iter_mut().enumerate() {
+                    *slot = ngp.predict_mean_with_surrogate_workspace(
+                        &queries[q * dim..(q + 1) * dim],
+                        ws,
+                    )?;
+                }
+
+                Ok(())
+            }
         }
     }
 
@@ -1189,6 +1511,10 @@ impl SurrogateModel {
             Self::Gek(gek) => {
                 let _ = gek.predict_mean_with_workspace(x, ws)?;
                 gek.finish_variance_bounded_with_workspace(var_stop, ws)
+            }
+            Self::Nystrom(ngp) => {
+                let pred = ngp.predict_with_surrogate_workspace(x, ws)?;
+                Ok((pred.variance > var_stop).then_some(pred.variance))
             }
         }
     }
@@ -1210,11 +1536,15 @@ impl SurrogateModel {
                 let _ = gek.predict_mean_with_workspace(x, ws)?;
                 gek.finish_variance_bounded_with_workspace(var_stop, ws)
             }
+            Self::Nystrom(ngp) => {
+                let pred = ngp.predict_with_surrogate_workspace(x, ws)?;
+                Ok((pred.variance > var_stop).then_some(pred.variance))
+            }
         }
     }
 
     /// Evaluate $y_A$, $y_B$, and all $d$ Saltelli rank-1 coordinate-swapped means
-    /// in $O(n d)$ for GP (or standard GEK workspace calls).
+    /// in $O(n d)$ for GP (or standard GEK / Nyström workspace calls).
     ///
     /// # Errors
     ///
@@ -1228,11 +1558,11 @@ impl SurrogateModel {
     ) -> Result<(f64, f64)> {
         match self {
             Self::Gp(gp) => Ok(gp.predict_sobol_ab_row_with_workspace(row_a, row_b, y_ab_out, ws)),
-            Self::Gek(gek) => {
+            Self::Gek(_) | Self::Nystrom(_) => {
                 let d = row_a.len();
                 ws.ensure_dim(d);
-                let ya = gek.predict_mean_with_workspace(row_a, ws)?;
-                let yb = gek.predict_mean_with_workspace(row_b, ws)?;
+                let ya = self.predict_mean_with_workspace(row_a, ws)?;
+                let yb = self.predict_mean_with_workspace(row_b, ws)?;
                 ws.u_buf[..d].copy_from_slice(row_a);
 
                 for j in 0..d {
@@ -1242,10 +1572,10 @@ impl SurrogateModel {
 
                     if d <= 64 {
                         pt_tmp[..d].copy_from_slice(&ws.u_buf[..d]);
-                        y_ab_out[j] = gek.predict_mean_with_workspace(&pt_tmp[..d], ws)?;
+                        y_ab_out[j] = self.predict_mean_with_workspace(&pt_tmp[..d], ws)?;
                     } else {
                         let copy = ws.u_buf[..d].to_vec();
-                        y_ab_out[j] = gek.predict_mean_with_workspace(&copy, ws)?;
+                        y_ab_out[j] = self.predict_mean_with_workspace(&copy, ws)?;
                     }
 
                     ws.u_buf[j] = saved;
@@ -1270,6 +1600,10 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.finish_variance_bounded_with_workspace(var_stop, ws),
             Self::Gek(gek) => gek.finish_variance_bounded_with_workspace(var_stop, ws),
+            Self::Nystrom(ngp) => {
+                let v = ngp.finish_variance_with_surrogate_workspace(ws);
+                Ok((v > var_stop).then_some(v))
+            }
         }
     }
 
@@ -1283,6 +1617,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.finish_variance_with_workspace(ws),
             Self::Gek(gek) => gek.finish_variance_with_workspace(ws),
+            Self::Nystrom(ngp) => Ok(ngp.finish_variance_with_surrogate_workspace(ws)),
         }
     }
 
@@ -1299,6 +1634,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.predict_with_workspace(x, ws),
             Self::Gek(gek) => gek.predict_with_workspace(x, ws),
+            Self::Nystrom(ngp) => ngp.predict_with_surrogate_workspace(x, ws),
         }
     }
 
@@ -1316,6 +1652,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.predict_with_gradient_with_workspace(x, ws),
             Self::Gek(gek) => gek.predict_with_gradient_with_workspace(x, ws),
+            Self::Nystrom(ngp) => ngp.predict_with_gradient_with_surrogate_workspace(x, ws),
         }
     }
 
@@ -1326,13 +1663,14 @@ impl SurrogateModel {
         self.kernel().variance().max(0.0).sqrt()
     }
 
-    /// Number of Cholesky matrix rows (`N` for GP, `N * (dim + 1)` for GEK).
+    /// Number of Cholesky / Nyström observation rows (`N` for GP/Nyström, `N * (dim + 1)` for GEK).
     #[inline]
     #[must_use]
     pub fn obs_rows(&self) -> usize {
         match self {
             Self::Gp(gp) => gp.len(),
             Self::Gek(gek) => gek.obs_rows(),
+            Self::Nystrom(ngp) => ngp.len(),
         }
     }
 
@@ -1345,6 +1683,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.predict_with_gradient(x),
             Self::Gek(gek) => gek.predict_with_gradient(x),
+            Self::Nystrom(ngp) => ngp.predict_with_gradient(x),
         }
     }
 
@@ -1355,6 +1694,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.kernel(),
             Self::Gek(gek) => gek.kernel(),
+            Self::Nystrom(ngp) => ngp.kernel(),
         }
     }
 
@@ -1365,6 +1705,7 @@ impl SurrogateModel {
         match self {
             Self::Gp(gp) => gp.noise_variance(),
             Self::Gek(gek) => gek.value_noise(),
+            Self::Nystrom(ngp) => ngp.noise_variance(),
         }
     }
 

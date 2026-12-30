@@ -679,6 +679,7 @@ impl ActiveHighSigmaEstimator {
                     false
                 }
             }
+            SurrogateModel::Nystrom(_) => false,
         }
     }
 

@@ -26,15 +26,19 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use broomstick_core::{Elementary as _, Float as _};
-use broomstick_interpolation::{GpKernel, GpPrediction};
+use broomstick_interpolation::{GpFitOptions, GpKernel, GpPrediction, GpPredictionWithGradient};
 use gemmstone_core::{
     Accum, Executor, LANE_ALIGN, LinOp, MemBuffer, MemStack, StackReq, VectorView, VectorViewMut,
 };
 use gemmstone_lowrank::{KernelLinOp, NystromPcg, NystromPcgOptions};
-use minimancer_core::{CounterRng, Error, Result};
+use minimancer_core::{Bounds, CounterRng, Error, NoStop, Objective, Result};
+use minimancer_local::{LbfgsB, LbfgsBOptions};
 
 use crate::cholesky_inc::IncrementalCholesky;
-use crate::surrogate::{KernelFamily, eval_kernel_fast, eval_kernel_from_r2, precompute_inv_l2};
+use crate::surrogate::{
+    GpGradPrediction, KernelFamily, SQRT_3, SQRT_5, SurrogateWorkspace, eval_kernel_fast,
+    eval_kernel_from_r2, eval_kernel_with_grad_a_fast, precompute_inv_l2,
+};
 
 /// Sketch construction strategy for [`NystromGp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,15 +144,42 @@ pub struct NystromFitReport {
     pub pcg_relative_residual: f64,
 }
 
+/// Configuration for Stochastic Lanczos Quadrature (`SLQ`) and Hutch++
+/// marginal log-likelihood estimation on [`NystromGp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NystromSlqOptions {
+    /// Number of deflated Rademacher probe vectors for Hutch++ / SLQ (default `16`).
+    pub num_probes: usize,
+    /// Number of symmetric Lanczos steps per probe for $\log\det$ quadrature (default `10`).
+    pub lanczos_steps: usize,
+    /// Deterministic PRNG seed controlling probe vectors (default `1337`).
+    pub seed: u64,
+}
+
+impl Default for NystromSlqOptions {
+    fn default() -> Self {
+        Self {
+            num_probes: 16,
+            lanczos_steps: 10,
+            seed: 1337,
+        }
+    }
+}
+
 /// Reusable zero-allocation scratch workspace for warm [`NystromGp`] PCG solves
-/// (backed by `gemmstone-core`'s [`MemBuffer`] / [`MemStack`]) and fused
-/// `apply_trans` posterior predictions!
+/// (backed by `gemmstone-core`'s [`MemBuffer`] / [`MemStack`]), fused
+/// `apply_trans` posterior predictions, and exact analytical gradients!
 pub struct NystromPcgWorkspace {
     r: Vec<f64>,
     z: Vec<f64>,
     p: Vec<f64>,
     ap: Vec<f64>,
     u_proj: Vec<f64>,
+    grad_k_tmp: Vec<f64>,
+    mean_grad: Vec<f64>,
+    var_grad: Vec<f64>,
+    sd_grad: Vec<f64>,
     gemmstone_scratch: MemBuffer,
 }
 
@@ -157,6 +188,7 @@ impl core::fmt::Debug for NystromPcgWorkspace {
         f.debug_struct("NystromPcgWorkspace")
             .field("vec_cap", &self.r.len())
             .field("rank_cap", &self.u_proj.len())
+            .field("dim_cap", &self.mean_grad.len())
             .finish()
     }
 }
@@ -174,6 +206,15 @@ impl NystromPcgWorkspace {
     /// execute with **zero heap allocations**.
     #[must_use]
     pub fn with_capacity(max_points: usize, max_rank: usize) -> Self {
+        Self::with_capacity_and_dim(max_points, max_rank, 0)
+    }
+
+    /// Pre-allocate scratch for up to `max_points` training sites, `max_rank`
+    /// Nyström basis columns, and `dim` input coordinates so warm
+    /// [`NystromGp::predict_with_gradient_with_workspace`] executes with **zero
+    /// heap allocations**.
+    #[must_use]
+    pub fn with_capacity_and_dim(max_points: usize, max_rank: usize, dim: usize) -> Self {
         let r_cap = max_rank.max(1);
         let req = gemmstone_pcg_scratch_req(max_points, r_cap);
 
@@ -183,7 +224,53 @@ impl NystromPcgWorkspace {
             p: vec![0.0_f64; max_points],
             ap: vec![0.0_f64; max_points],
             u_proj: vec![0.0_f64; r_cap],
+            grad_k_tmp: vec![0.0_f64; dim],
+            mean_grad: vec![0.0_f64; dim],
+            var_grad: vec![0.0_f64; dim],
+            sd_grad: vec![0.0_f64; dim],
             gemmstone_scratch: MemBuffer::new(req),
+        }
+    }
+
+    /// Borrow the posterior mean gradient $\nabla_x \mu(x)$ computed by the most recent
+    /// [`NystromGp::predict_with_gradient_with_workspace`] call.
+    #[inline]
+    #[must_use]
+    pub fn mean_grad(&self, dim: usize) -> &[f64] {
+        &self.mean_grad[..dim]
+    }
+
+    /// Borrow the posterior variance gradient $\nabla_x \sigma^2(x)$ computed by the
+    /// most recent [`NystromGp::predict_with_gradient_with_workspace`] call.
+    #[inline]
+    #[must_use]
+    pub fn variance_grad(&self, dim: usize) -> &[f64] {
+        &self.var_grad[..dim]
+    }
+
+    /// Borrow the posterior standard-deviation gradient $\nabla_x \sigma(x)$ computed by
+    /// the most recent [`NystromGp::predict_with_gradient_with_workspace`] call.
+    #[inline]
+    #[must_use]
+    pub fn std_dev_grad(&self, dim: usize) -> &[f64] {
+        &self.sd_grad[..dim]
+    }
+
+    fn ensure_dim(&mut self, dim: usize) {
+        if self.grad_k_tmp.len() < dim {
+            self.grad_k_tmp.resize(dim, 0.0);
+        }
+
+        if self.mean_grad.len() < dim {
+            self.mean_grad.resize(dim, 0.0);
+        }
+
+        if self.var_grad.len() < dim {
+            self.var_grad.resize(dim, 0.0);
+        }
+
+        if self.sd_grad.len() < dim {
+            self.sd_grad.resize(dim, 0.0);
         }
     }
 
@@ -253,6 +340,9 @@ pub struct NystromGp {
     prior_mean: f64,
     /// Flattened row-major `n * dim` training points.
     points: Vec<f64>,
+    /// Centered training targets `y_i - prior_mean` of length `n`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    centered_y: Vec<f64>,
     /// Dual weights `alpha` of length `n`.
     alpha: Vec<f64>,
     /// Retained rank `r` of the orthonormal Nyström eigenbasis.
@@ -562,6 +652,460 @@ impl NystromGp {
         self.predict_with_workspace(x, &mut ws)
     }
 
+    /// Predict posterior mean, Nyström variance, and **exact analytical spatial
+    /// gradients** $\nabla_x \mu(x)$, $\nabla_x \sigma^2(x)$, $\nabla_x \sigma(x)$
+    /// using a two-pass $O(r + d)$ streaming algorithm with **zero warm-loop heap
+    /// allocations** (writing gradients into `ws.mean_grad(dim)`,
+    /// `ws.variance_grad(dim)`, and `ws.std_dev_grad(dim)`).
+    ///
+    /// # Errors
+    ///
+    /// Rejects wrong dimension or non-finite query coordinates.
+    pub fn predict_with_gradient_with_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut NystromPcgWorkspace,
+    ) -> Result<GpGradPrediction> {
+        let d = self.dim;
+
+        if x.len() != d {
+            return Err(Error::DimensionMismatch {
+                expected: d,
+                actual: x.len(),
+            });
+        }
+
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        let r = self.rank;
+
+        if ws.u_proj.len() < r {
+            ws.u_proj.resize(r, 0.0);
+        }
+
+        ws.ensure_dim(d);
+
+        let pred = self.predict_grad_into_slices(
+            x,
+            &mut ws.u_proj[..r],
+            &mut ws.grad_k_tmp[..d],
+            &mut ws.mean_grad[..d],
+            &mut ws.var_grad[..d],
+            &mut ws.sd_grad[..d],
+        );
+
+        Ok(pred)
+    }
+
+    /// Convenience allocating wrapper around [`Self::predict_with_gradient_with_workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects wrong dimension or non-finite query coordinates.
+    pub fn predict_with_gradient(&self, x: &[f64]) -> Result<GpPredictionWithGradient> {
+        let mut ws = NystromPcgWorkspace::with_capacity_and_dim(0, self.rank, self.dim);
+        let pred = self.predict_with_gradient_with_workspace(x, &mut ws)?;
+
+        Ok(GpPredictionWithGradient {
+            mean: pred.mean,
+            variance: pred.variance,
+            std_dev: pred.std_dev,
+            mean_grad: ws.mean_grad[..self.dim].to_vec(),
+            variance_grad: ws.var_grad[..self.dim].to_vec(),
+        })
+    }
+
+    /// Estimate the log marginal likelihood
+    /// $\log p(\mathbf{y} \mid X, \boldsymbol{\theta}) = -\frac{1}{2}(\mathbf{y} - \bar{y})^\top \boldsymbol{\alpha} - \frac{1}{2}\log\det(K + \sigma_n^2 I) - \frac{N}{2}\log(2\pi)$
+    /// using **deflated Stochastic Lanczos Quadrature (`SLQ`) / Hutch++**!
+    ///
+    /// The retained Nyström eigenspace $\mathrm{col}(U)$ is integrated **exactly**
+    /// ($\sum_{j=0}^{r-1} \log(\hat{\lambda}_j + \sigma_n^2)$), while the remaining
+    /// orthogonal complement $\mathrm{col}(U)^\perp$ is estimated via variance-reduced
+    /// symmetric Lanczos quadrature on Rademacher probes projected by $(I - U U^\top)$.
+    ///
+    /// # Errors
+    ///
+    /// Rejects zero probes or zero Lanczos steps.
+    pub fn log_marginal_likelihood_slq(&self, slq_opts: NystromSlqOptions) -> Result<f64> {
+        if slq_opts.num_probes == 0 || slq_opts.lanczos_steps == 0 {
+            return Err(Error::InvalidParameter(
+                "NystromSlqOptions num_probes and lanczos_steps must be >= 1",
+            ));
+        }
+
+        let n = self.n;
+        let r = self.rank;
+        let noise = self.noise_variance;
+
+        let y_dot_alpha = if self.centered_y.len() == n {
+            dot_unrolled4(&self.centered_y, &self.alpha)
+        } else {
+            0.0
+        };
+
+        let mut log_det_u = 0.0_f64;
+
+        for &lam in &self.eigvals {
+            log_det_u += (lam + noise).max(1e-30).ln();
+        }
+
+        let log_det_perp = if r >= n {
+            0.0
+        } else {
+            let op = self.kernel_lin_op();
+            let mut empty_scratch = MemBuffer::new(StackReq::EMPTY);
+            estimate_deflated_slq_log_det(n, r, &self.basis_u, noise, slq_opts, |v, out| {
+                apply_reg_kernel_op(&op, noise, v, out, Executor::Seq, &mut empty_scratch)
+            })
+        };
+
+        let log_det = log_det_u + log_det_perp;
+        let const_term = (n as f64) * core::f64::consts::TAU.ln();
+
+        Ok(-0.5 * (y_dot_alpha + log_det + const_term))
+    }
+
+    /// Fit [`NystromGp`] hyperparameters via **SLQ / Hutch++ marginal log-likelihood**
+    /// maximization using projected `L-BFGS-B` over log-length-scales, log-signal-variance,
+    /// and (when enabled in `fit_opts`) log-noise-variance!
+    ///
+    /// Uses common random numbers (deterministic Rademacher probes) and exact deflated
+    /// Hutch++ trace gradients $\mathrm{tr}(A^{-1}\dot{A}) = \mathrm{tr}_U(A^{-1}\dot{A}) + \mathrm{tr}_\perp(P^{-1}\dot{A})$
+    /// for smooth, low-variance hyperparameter convergence on large datasets.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid data, options, or factorization failures.
+    pub fn fit_mle(
+        points: &[&[f64]],
+        values: &[f64],
+        initial_kernel: GpKernel,
+        initial_noise: f64,
+        fit_opts: GpFitOptions,
+        nystrom_opts: NystromGpOptions,
+        slq_opts: NystromSlqOptions,
+    ) -> Result<Self> {
+        nystrom_opts.validate()?;
+
+        if slq_opts.num_probes == 0 || slq_opts.lanczos_steps == 0 {
+            return Err(Error::InvalidParameter(
+                "NystromSlqOptions num_probes and lanczos_steps must be >= 1",
+            ));
+        }
+
+        let n = points.len();
+
+        if n == 0 || values.len() != n {
+            return Err(Error::DimensionMismatch {
+                expected: n.max(1),
+                actual: values.len(),
+            });
+        }
+
+        let dim = points[0].len();
+
+        if dim == 0 {
+            return Err(Error::InvalidParameter("NystromGp dimension must be >= 1"));
+        }
+
+        let is_ard = matches!(
+            initial_kernel,
+            GpKernel::ArdSquaredExponential { .. }
+                | GpKernel::ArdMatern32 { .. }
+                | GpKernel::ArdMatern52 { .. }
+        );
+        let family = KernelFamily::from_kernel(&initial_kernel);
+        let n_ls = if is_ard { dim } else { 1 };
+        let opt_noise = fit_opts.optimize_noise;
+        let n_params = n_ls + 1 + usize::from(opt_noise);
+
+        let mut theta0 = Vec::with_capacity(n_params);
+        let mut lo = Vec::with_capacity(n_params);
+        let mut hi = Vec::with_capacity(n_params);
+
+        let ls_lo = fit_opts.min_length_scale.max(1e-6).ln();
+        let ls_hi = fit_opts
+            .max_length_scale
+            .max(fit_opts.min_length_scale)
+            .ln();
+
+        match &initial_kernel {
+            GpKernel::SquaredExponential { length_scale, .. }
+            | GpKernel::Matern32 { length_scale, .. }
+            | GpKernel::Matern52 { length_scale, .. } => {
+                theta0.push(length_scale.max(1e-6).ln().clamp(ls_lo, ls_hi));
+                lo.push(ls_lo);
+                hi.push(ls_hi);
+            }
+            GpKernel::ArdSquaredExponential { length_scales, .. }
+            | GpKernel::ArdMatern32 { length_scales, .. }
+            | GpKernel::ArdMatern52 { length_scales, .. } => {
+                for &ls in length_scales.iter().take(dim) {
+                    theta0.push(ls.max(1e-6).ln().clamp(ls_lo, ls_hi));
+                    lo.push(ls_lo);
+                    hi.push(ls_hi);
+                }
+            }
+        }
+
+        let var_lo = fit_opts.min_variance.max(1e-10).ln();
+        let var_hi = fit_opts.max_variance.max(fit_opts.min_variance).ln();
+        theta0.push(
+            initial_kernel
+                .variance()
+                .max(1e-10)
+                .ln()
+                .clamp(var_lo, var_hi),
+        );
+        lo.push(var_lo);
+        hi.push(var_hi);
+
+        if opt_noise {
+            let n_lo = fit_opts.min_noise.max(1e-10).ln();
+            let n_hi = fit_opts.max_noise.max(fit_opts.min_noise).ln();
+            theta0.push(initial_noise.max(1e-10).ln().clamp(n_lo, n_hi));
+            lo.push(n_lo);
+            hi.push(n_hi);
+        }
+
+        let bounds = Bounds::new(lo, hi)?;
+
+        // Pre-generate deterministic Rademacher probes once (Common Random Numbers!).
+        let m_probes = slq_opts.num_probes;
+        let mut rng = CounterRng::new(slq_opts.seed);
+        let mut probes = vec![0.0_f64; m_probes * n];
+
+        for slot in &mut probes {
+            *slot = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+        }
+
+        // During inner L-BFGS-B iterations use fast deterministic landmark Nyström
+        // so hyperparameter optimization is smooth and fast; final fit uses caller's options!
+        let mut inner_opts = nystrom_opts;
+        inner_opts.sketch_kind = NystromSketchKind::InducingLandmarks;
+        inner_opts.adaptive_rank_doubling = false;
+
+        let obj = NystromMleObjective {
+            points,
+            values,
+            dim,
+            family,
+            is_ard,
+            n_ls,
+            opt_noise,
+            fixed_noise: initial_noise.max(1e-10),
+            inner_opts,
+            slq_opts,
+            probes: &probes,
+            bounds: &bounds,
+        };
+
+        let lbfgs = LbfgsB::new(LbfgsBOptions {
+            memory: 8,
+            max_iterations: fit_opts.max_iters.clamp(5, 40),
+            grad_tol: 1e-4,
+            ftol: 1e-7,
+            ..LbfgsBOptions::default()
+        });
+
+        let best_theta = match lbfgs.solve(&obj, &theta0, &NoStop) {
+            Ok(res) if res.x.iter().all(|v| v.is_finite()) => res.x,
+            _ => theta0,
+        };
+
+        let (best_kernel, best_noise) = unpack_nystrom_theta(
+            &best_theta,
+            family,
+            is_ard,
+            n_ls,
+            opt_noise,
+            initial_noise.max(1e-10),
+        );
+
+        Self::fit(points, values, best_kernel, best_noise, nystrom_opts)
+    }
+
+    pub(crate) fn predict_mean_with_surrogate_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<f64> {
+        let d = self.dim;
+
+        if x.len() != d {
+            return Err(Error::DimensionMismatch {
+                expected: d,
+                actual: x.len(),
+            });
+        }
+
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        let r = self.rank;
+        ws.ensure_u_proj(r);
+        let u_proj = &mut ws.u_proj[..r];
+        u_proj.fill(0.0);
+
+        let mut mean = self.prior_mean;
+
+        for i in 0..self.n {
+            let pi = &self.points[i * d..(i + 1) * d];
+            let k_i = eval_kernel_fast(self.family, self.variance, &self.inv_l2, x, pi);
+            mean += k_i * self.alpha[i];
+
+            let u_row = &self.basis_u[i * r..(i + 1) * r];
+            axpy_unrolled4(u_proj, u_row, k_i);
+        }
+
+        Ok(mean)
+    }
+
+    pub(crate) fn finish_variance_with_surrogate_workspace(&self, ws: &SurrogateWorkspace) -> f64 {
+        let r = self.rank;
+        let mut var_reduction = 0.0_f64;
+
+        for j in 0..r {
+            let pj = ws.u_proj[j];
+            var_reduction += (pj * pj) * self.inv_eig_plus_noise[j];
+        }
+
+        (self.variance - var_reduction).max(0.0)
+    }
+
+    pub(crate) fn predict_with_surrogate_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<GpPrediction> {
+        let mean = self.predict_mean_with_surrogate_workspace(x, ws)?;
+        let variance = self.finish_variance_with_surrogate_workspace(ws);
+
+        Ok(GpPrediction {
+            mean,
+            variance,
+            std_dev: variance.sqrt(),
+        })
+    }
+
+    pub(crate) fn predict_with_gradient_with_surrogate_workspace(
+        &self,
+        x: &[f64],
+        ws: &mut SurrogateWorkspace,
+    ) -> Result<GpGradPrediction> {
+        let d = self.dim;
+
+        if x.len() != d {
+            return Err(Error::DimensionMismatch {
+                expected: d,
+                actual: x.len(),
+            });
+        }
+
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        let r = self.rank;
+        ws.ensure_dim(d);
+        ws.ensure_u_proj(r);
+
+        let pred = self.predict_grad_into_slices(
+            x,
+            &mut ws.u_proj[..r],
+            &mut ws.g_buf[..d],
+            &mut ws.mean_grad[..d],
+            &mut ws.var_grad[..d],
+            &mut ws.sd_grad[..d],
+        );
+
+        Ok(pred)
+    }
+
+    fn predict_grad_into_slices(
+        &self,
+        x: &[f64],
+        u_proj: &mut [f64],
+        grad_k_tmp: &mut [f64],
+        mean_grad: &mut [f64],
+        var_grad: &mut [f64],
+        sd_grad: &mut [f64],
+    ) -> GpGradPrediction {
+        let d = self.dim;
+        let r = self.rank;
+
+        u_proj.fill(0.0);
+        mean_grad.fill(0.0);
+        var_grad.fill(0.0);
+
+        let mut mean = self.prior_mean;
+
+        // Pass 1: fused streaming mean and U^T k_* projection (zero O(N) scratch!).
+        for i in 0..self.n {
+            let pi = &self.points[i * d..(i + 1) * d];
+            let k_i = eval_kernel_fast(self.family, self.variance, &self.inv_l2, x, pi);
+            mean += k_i * self.alpha[i];
+
+            let u_row = &self.basis_u[i * r..(i + 1) * r];
+            axpy_unrolled4(u_proj, u_row, k_i);
+        }
+
+        let mut var_reduction = 0.0_f64;
+
+        for j in 0..r {
+            let pj = u_proj[j];
+            let inv_l = self.inv_eig_plus_noise[j];
+            var_reduction += (pj * pj) * inv_l;
+            u_proj[j] = pj * inv_l;
+        }
+
+        let variance = (self.variance - var_reduction).max(0.0);
+        let std_dev = variance.sqrt();
+
+        // Pass 2: streaming exact gradients using w_i = dot(U[i, :], u_proj_scaled).
+        for i in 0..self.n {
+            let pi = &self.points[i * d..(i + 1) * d];
+            let _ = eval_kernel_with_grad_a_fast(
+                self.family,
+                self.variance,
+                &self.inv_l2,
+                x,
+                pi,
+                grad_k_tmp,
+            );
+
+            let ai = self.alpha[i];
+            let u_row = &self.basis_u[i * r..(i + 1) * r];
+            let wi = -2.0 * dot_unrolled4(u_row, u_proj);
+
+            for axis in 0..d {
+                let gk = grad_k_tmp[axis];
+                mean_grad[axis] += ai * gk;
+                var_grad[axis] += wi * gk;
+            }
+        }
+
+        if std_dev > 0.0 {
+            let inv_2sd = 0.5 / std_dev;
+
+            for axis in 0..d {
+                sd_grad[axis] = var_grad[axis] * inv_2sd;
+            }
+        } else {
+            sd_grad.fill(0.0);
+        }
+
+        GpGradPrediction {
+            mean,
+            variance,
+            std_dev,
+        }
+    }
+
     fn kernel_lin_op(&self) -> KernelLinOp<f64, impl Fn(usize, usize) -> f64 + Sync + '_> {
         let dim = self.dim;
         let family = self.family;
@@ -772,6 +1316,7 @@ fn fit_core(
                 noise_variance,
                 prior_mean,
                 points: flat,
+                centered_y,
                 alpha,
                 rank,
                 basis_u,
@@ -926,6 +1471,7 @@ fn fit_core(
                 noise_variance,
                 prior_mean,
                 points: flat,
+                centered_y,
                 alpha,
                 rank,
                 basis_u,
@@ -1404,4 +1950,395 @@ fn select_farthest_landmarks(
     }
 
     selected
+}
+
+fn project_orth_complement(
+    n: usize,
+    rank: usize,
+    basis_u: &[f64],
+    v: &mut [f64],
+    u_proj: &mut [f64],
+) {
+    if rank == 0 {
+        return;
+    }
+
+    u_proj[..rank].fill(0.0);
+
+    for i in 0..n {
+        let vi = v[i];
+        axpy_unrolled4(&mut u_proj[..rank], &basis_u[i * rank..(i + 1) * rank], vi);
+    }
+
+    for i in 0..n {
+        let row = &basis_u[i * rank..(i + 1) * rank];
+        v[i] -= dot_unrolled4(row, &u_proj[..rank]);
+    }
+}
+
+/// Deflated Stochastic Lanczos Quadrature (`SLQ`) on the orthogonal complement
+/// $\mathrm{col}(U)^\perp$ of the Nyström eigenbasis $U$.
+fn estimate_deflated_slq_log_det<A>(
+    n: usize,
+    rank: usize,
+    basis_u: &[f64],
+    noise_variance: f64,
+    slq_opts: NystromSlqOptions,
+    mut apply_a: A,
+) -> f64
+where
+    A: FnMut(&[f64], &mut [f64]),
+{
+    let m_probes = slq_opts.num_probes;
+    let m_steps = slq_opts
+        .lanczos_steps
+        .clamp(2, 32)
+        .min(n.saturating_sub(rank).max(1));
+
+    let mut rng = CounterRng::new(slq_opts.seed);
+    let mut u_proj = vec![0.0_f64; rank.max(1)];
+    let mut q_basis = vec![0.0_f64; m_steps * n];
+    let mut w = vec![0.0_f64; n];
+    let mut alphas = vec![0.0_f64; m_steps];
+    let mut betas = vec![0.0_f64; m_steps];
+
+    let mut est_sum = 0.0_f64;
+
+    for _ in 0..m_probes {
+        let q0 = &mut q_basis[..n];
+
+        for slot in q0.iter_mut() {
+            *slot = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+        }
+
+        project_orth_complement(n, rank, basis_u, q0, &mut u_proj);
+        let q_norm_sq = dot_unrolled4(q0, q0);
+
+        if q_norm_sq <= 1e-24 {
+            continue;
+        }
+
+        let inv_norm = 1.0 / q_norm_sq.sqrt();
+
+        for slot in q0.iter_mut() {
+            *slot *= inv_norm;
+        }
+
+        let mut actual_steps = 0_usize;
+
+        for t in 0..m_steps {
+            let vt = &q_basis[t * n..(t + 1) * n];
+            apply_a(vt, &mut w);
+            project_orth_complement(n, rank, basis_u, &mut w, &mut u_proj);
+
+            let alpha_t = dot_unrolled4(vt, &w);
+            alphas[t] = alpha_t;
+            actual_steps = t + 1;
+
+            if t + 1 == m_steps {
+                break;
+            }
+
+            // Full reorthogonalization (tiny m_steps <= 32) prevents Lanczos ghost eigenvalues!
+            for s in 0..=t {
+                let vs = &q_basis[s * n..(s + 1) * n];
+                let h = dot_unrolled4(vs, &w);
+                axpy_unrolled4(&mut w, vs, -h);
+            }
+
+            let beta_t = dot_unrolled4(&w, &w).sqrt();
+
+            if !beta_t.is_finite() || beta_t <= 1e-12 {
+                break;
+            }
+
+            betas[t] = beta_t;
+            let inv_b = 1.0 / beta_t;
+            let next_v = &mut q_basis[(t + 1) * n..(t + 2) * n];
+
+            for i in 0..n {
+                next_v[i] = w[i] * inv_b;
+            }
+        }
+
+        // Eigendecompose the small symmetric tridiagonal matrix T (actual_steps × actual_steps).
+        let mut t_mat = vec![0.0_f64; actual_steps * actual_steps];
+
+        for t in 0..actual_steps {
+            t_mat[t * actual_steps + t] = alphas[t];
+
+            if t + 1 < actual_steps {
+                t_mat[t * actual_steps + (t + 1)] = betas[t];
+                t_mat[(t + 1) * actual_steps + t] = betas[t];
+            }
+        }
+
+        let (eigs, vecs) = symmetric_jacobi_eigen(&t_mat, actual_steps);
+        let mut quad = 0.0_f64;
+
+        for l in 0..actual_steps {
+            let weight = vecs[l];
+            let lam = eigs[l].max(noise_variance).max(1e-30);
+            quad += weight * weight * lam.ln();
+        }
+
+        est_sum += q_norm_sq * quad;
+    }
+
+    est_sum / (m_probes as f64)
+}
+
+fn unpack_nystrom_theta(
+    theta: &[f64],
+    family: KernelFamily,
+    is_ard: bool,
+    n_ls: usize,
+    opt_noise: bool,
+    fixed_noise: f64,
+) -> (GpKernel, f64) {
+    let var = theta[n_ls].exp();
+    let noise = if opt_noise {
+        theta[n_ls + 1].exp()
+    } else {
+        fixed_noise
+    };
+
+    let kernel = if is_ard {
+        let ls: Vec<f64> = theta[..n_ls].iter().map(|&t| t.exp()).collect();
+
+        match family {
+            KernelFamily::SquaredExponential => GpKernel::ArdSquaredExponential {
+                length_scales: ls,
+                variance: var,
+            },
+            KernelFamily::Matern32 => GpKernel::ArdMatern32 {
+                length_scales: ls,
+                variance: var,
+            },
+            KernelFamily::Matern52 => GpKernel::ArdMatern52 {
+                length_scales: ls,
+                variance: var,
+            },
+        }
+    } else {
+        let ls = theta[0].exp();
+
+        match family {
+            KernelFamily::SquaredExponential => GpKernel::SquaredExponential {
+                length_scale: ls,
+                variance: var,
+            },
+            KernelFamily::Matern32 => GpKernel::Matern32 {
+                length_scale: ls,
+                variance: var,
+            },
+            KernelFamily::Matern52 => GpKernel::Matern52 {
+                length_scale: ls,
+                variance: var,
+            },
+        }
+    };
+
+    (kernel, noise)
+}
+
+#[inline]
+fn eval_dk_dr2(family: KernelFamily, variance: f64, r2: f64) -> f64 {
+    match family {
+        KernelFamily::SquaredExponential => -0.5 * variance * (-0.5 * r2).exp(),
+        KernelFamily::Matern32 => {
+            let s = SQRT_3 * r2.sqrt();
+            -1.5 * variance * (-s).exp()
+        }
+        KernelFamily::Matern52 => {
+            let s = SQRT_5 * r2.sqrt();
+            -(5.0 / 6.0) * variance * (1.0 + s) * (-s).exp()
+        }
+    }
+}
+
+struct NystromMleObjective<'a> {
+    points: &'a [&'a [f64]],
+    values: &'a [f64],
+    dim: usize,
+    family: KernelFamily,
+    is_ard: bool,
+    n_ls: usize,
+    opt_noise: bool,
+    fixed_noise: f64,
+    inner_opts: NystromGpOptions,
+    slq_opts: NystromSlqOptions,
+    probes: &'a [f64],
+    bounds: &'a Bounds,
+}
+
+impl Objective for NystromMleObjective<'_> {
+    fn dim(&self) -> usize {
+        self.n_ls + 1 + usize::from(self.opt_noise)
+    }
+
+    fn eval(&self, theta: &[f64]) -> Result<f64> {
+        let (kernel, noise) = unpack_nystrom_theta(
+            theta,
+            self.family,
+            self.is_ard,
+            self.n_ls,
+            self.opt_noise,
+            self.fixed_noise,
+        );
+        let gp = NystromGp::fit(self.points, self.values, kernel, noise, self.inner_opts)?;
+        let lml = gp.log_marginal_likelihood_slq(self.slq_opts)?;
+
+        if !lml.is_finite() {
+            return Err(Error::NonFinite);
+        }
+
+        Ok(-lml)
+    }
+
+    fn has_gradient(&self) -> bool {
+        true
+    }
+
+    fn eval_with_grad(&self, theta: &[f64], grad_out: &mut [f64]) -> Result<f64> {
+        let (kernel, noise) = unpack_nystrom_theta(
+            theta,
+            self.family,
+            self.is_ard,
+            self.n_ls,
+            self.opt_noise,
+            self.fixed_noise,
+        );
+        let gp = NystromGp::fit(self.points, self.values, kernel, noise, self.inner_opts)?;
+        let lml = gp.log_marginal_likelihood_slq(self.slq_opts)?;
+
+        if !lml.is_finite() {
+            return Err(Error::NonFinite);
+        }
+
+        let n = gp.n;
+        let d = self.dim;
+        let r = gp.rank;
+        let m_probes = self.slq_opts.num_probes;
+        let inv_m = 1.0 / (m_probes as f64);
+
+        // Build Hutch++ orthogonal probe vectors q_k = (I - U U^T) z_k and
+        // preconditioned probes p_k = P^{-1} q_k = inv_tail_scale * q_k.
+        let mut q_probes = vec![0.0_f64; m_probes * n];
+        let mut u_proj = vec![0.0_f64; r.max(1)];
+
+        for k in 0..m_probes {
+            let dst = &mut q_probes[k * n..(k + 1) * n];
+            dst.copy_from_slice(&self.probes[k * n..(k + 1) * n]);
+            project_orth_complement(n, r, &gp.basis_u, dst, &mut u_proj);
+        }
+
+        // Accumulate d(NLL)/dtheta = 0.5 * (tr(A^{-1} dA/dtheta) - alpha^T (dA/dtheta) alpha)
+        // using Hutch++ trace decomposition: exact on col(U) + deflated Rademacher probes on col(U)^perp!
+        grad_out.fill(0.0);
+
+        let inv_tail = gp.inv_tail_scale;
+        let var = gp.variance;
+        let inv_l2 = &gp.inv_l2;
+        let flat = &gp.points;
+
+        let mut g_var = 0.0_f64;
+        let mut g_ls = vec![0.0_f64; self.n_ls];
+
+        for i in 0..n {
+            let pi = &flat[i * d..(i + 1) * d];
+            let ai = gp.alpha[i];
+            let ui = &gp.basis_u[i * r..(i + 1) * r];
+
+            // Diagonal entry (i == j): dK_ii / d(log var) = var, dK_ii / d(log ls) = 0.
+            let mut tr_ii = 0.0_f64;
+
+            for m in 0..r {
+                let uim = ui[m];
+                tr_ii += uim * uim * gp.inv_eig_plus_noise[m];
+            }
+
+            let mut probe_ii = 0.0_f64;
+
+            for k in 0..m_probes {
+                let qki = q_probes[k * n + i];
+                probe_ii += qki * qki;
+            }
+
+            tr_ii += inv_m * inv_tail * probe_ii;
+            g_var += 0.5 * (tr_ii - ai * ai) * var;
+
+            // Off-diagonal symmetric pairs (j < i), factor 2.0 cancels 0.5!
+            for j in 0..i {
+                let pj = &flat[j * d..(j + 1) * d];
+                let mut r2 = 0.0_f64;
+
+                for axis in 0..d {
+                    let diff = pi[axis] - pj[axis];
+                    r2 += diff * diff * inv_l2[axis];
+                }
+
+                let k_ij = eval_kernel_from_r2(self.family, var, r2);
+                let dk_dr2 = eval_dk_dr2(self.family, var, r2);
+
+                let uj = &gp.basis_u[j * r..(j + 1) * r];
+                let mut tr_ij = 0.0_f64;
+
+                for m in 0..r {
+                    tr_ij += ui[m] * uj[m] * gp.inv_eig_plus_noise[m];
+                }
+
+                let mut probe_ij = 0.0_f64;
+
+                for k in 0..m_probes {
+                    probe_ij += q_probes[k * n + i] * q_probes[k * n + j];
+                }
+
+                tr_ij += inv_m * inv_tail * probe_ij;
+                let w_ij = tr_ij - ai * gp.alpha[j];
+
+                g_var += w_ij * k_ij;
+
+                // dK_ij / d(log l_a) = -2 * (dk/dr2) * (diff_a^2 / l_a^2)
+                let ls_coeff = -2.0 * w_ij * dk_dr2;
+
+                if self.is_ard {
+                    for axis in 0..d {
+                        let diff = pi[axis] - pj[axis];
+                        g_ls[axis] += ls_coeff * (diff * diff * inv_l2[axis]);
+                    }
+                } else {
+                    g_ls[0] += ls_coeff * r2;
+                }
+            }
+        }
+
+        grad_out[..self.n_ls].copy_from_slice(&g_ls);
+        grad_out[self.n_ls] = g_var;
+
+        if self.opt_noise {
+            let alpha_norm_sq = dot_unrolled4(&gp.alpha, &gp.alpha);
+            let mut tr_inv_a = 0.0_f64;
+
+            for &inv_l in &gp.inv_eig_plus_noise {
+                tr_inv_a += inv_l;
+            }
+
+            let mut probe_norm_sq = 0.0_f64;
+
+            for k in 0..m_probes {
+                let qk = &q_probes[k * n..(k + 1) * n];
+                probe_norm_sq += dot_unrolled4(qk, qk);
+            }
+
+            tr_inv_a += inv_m * inv_tail * probe_norm_sq;
+            grad_out[self.n_ls + 1] = 0.5 * noise * (tr_inv_a - alpha_norm_sq);
+        }
+
+        Ok(-lml)
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        Some(self.bounds)
+    }
 }

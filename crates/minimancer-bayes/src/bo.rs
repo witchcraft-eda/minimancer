@@ -19,6 +19,7 @@ use minimancer_core::{
 use crate::acquisition::{
     AcquisitionKind, AcquisitionOptOptions, eval_acq_scalar, maximize_acquisition,
 };
+use crate::qlog_acq::{QLogEiOptions, maximize_qlog_ei_candidate};
 use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
 
 /// Configuration for `TuRBO`-style trust-region Bayesian optimization
@@ -121,6 +122,13 @@ struct ObservedPoint {
     constraints: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum QLogEiMode {
+    Standard(QLogEiOptions),
+    Noisy(QLogEiOptions),
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct SurrogateSnapshot {
@@ -145,6 +153,12 @@ impl SurrogateSnapshot {
                 grad_noise: gek.grad_noise(),
                 is_gek: true,
             },
+            SurrogateModel::Nystrom(ngp) => Self {
+                kernel: ngp.kernel().clone(),
+                value_noise: ngp.noise_variance(),
+                grad_noise: 0.0,
+                is_gek: false,
+            },
         }
     }
 }
@@ -167,11 +181,13 @@ pub struct BoCheckpoint {
     obs_since_refit: usize,
     obj_surrogate: Option<SurrogateSnapshot>,
     constraint_surrogates: Vec<SurrogateSnapshot>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    qlog_ei_mode: Option<QLogEiMode>,
 }
 
 /// Gradient-Enhanced & Constrained Bayesian Optimizer (`GP`, `GEK`, `LogCEI`,
-/// batch Kriging Believer `qEI`/`qCEI`, and `TuRBO` trust-region BO)
-/// implementing [`AskTellSolver`].
+/// pending-aware batch `qLogEI` / `qLogNoisyEI` / Kriging Believer `qEI`/`qCEI`,
+/// and `TuRBO` trust-region BO) implementing [`AskTellSolver`].
 #[derive(Clone, Debug)]
 pub struct BayesianOptimizer {
     space: DesignSpace,
@@ -188,6 +204,7 @@ pub struct BayesianOptimizer {
     obj_surrogate: Option<SurrogateModel>,
     constraint_surrogates: Vec<SurrogateModel>,
     obs_since_refit: usize,
+    qlog_ei_mode: Option<QLogEiMode>,
 }
 
 impl BayesianOptimizer {
@@ -250,7 +267,24 @@ impl BayesianOptimizer {
             obj_surrogate: None,
             constraint_surrogates: Vec::new(),
             obs_since_refit: 0,
+            qlog_ei_mode: None,
         })
+    }
+
+    /// Enable joint QMC log-space **`qLogEI`** acquisition conditioned on all
+    /// currently in-flight pending trials over the full joint posterior covariance!
+    #[must_use]
+    pub const fn with_qlog_ei(mut self, options: QLogEiOptions) -> Self {
+        self.qlog_ei_mode = Some(QLogEiMode::Standard(options));
+        self
+    }
+
+    /// Enable joint QMC log-space **`qLogNoisyEI`** acquisition conditioned on
+    /// all currently in-flight pending trials and noisy observed baselines!
+    #[must_use]
+    pub const fn with_qlog_noisy_ei(mut self, options: QLogEiOptions) -> Self {
+        self.qlog_ei_mode = Some(QLogEiMode::Noisy(options));
+        self
     }
 
     /// Borrow the currently fitted objective surrogate, if initialized.
@@ -442,6 +476,7 @@ impl BayesianOptimizer {
                 Some(g) => gek.append_site(&obs.unit, obs.value, g, &mut ws).is_ok(),
                 None => false,
             },
+            SurrogateModel::Nystrom(_) => false,
         };
 
         if !obj_ok {
@@ -515,7 +550,10 @@ impl BayesianOptimizer {
             opts.failure_tolerance
         };
 
-        if feasible && val < state.best_val_in_tr - 1e-6 * state.best_val_in_tr.abs().max(1.0) {
+        if feasible
+            && (!state.best_val_in_tr.is_finite()
+                || val < state.best_val_in_tr - 1e-6 * state.best_val_in_tr.abs().max(1.0))
+        {
             state.best_val_in_tr = val;
             state.success_count += 1;
             state.failure_count = 0;
@@ -697,28 +735,111 @@ impl AskTellSolver for BayesianOptimizer {
             }
         }
 
-        // Kriging Believer fantasy loop for parallel batch size q >= 1 using O(N^2) incremental appends!
-        let mut fantasy_obj = base_obj;
+        // Condition fantasy surrogates AND joint QMC acquisitions on ALL currently
+        // active `self.pending` trials BEFORE generating any new candidates, eliminating
+        // duplicate recommendations across asynchronous concurrent worker pools!
+        let total_cap = self.observations.len() + self.pending.len() + batch_size + 8;
+        let mut fantasy_obj = base_obj.clone();
         let mut fantasy_cons = self.constraint_surrogates.clone();
-        let mut ws = SurrogateWorkspace::with_capacity(
-            (self.observations.len() + batch_size + 4) * (self.space.dim() + 1),
-            self.space.dim(),
-        );
+
+        if let SurrogateModel::Gp(ref mut gp) = fantasy_obj {
+            gp.reserve_capacity(total_cap);
+        }
+
+        for cg in &mut fantasy_cons {
+            if let SurrogateModel::Gp(gp) = cg {
+                gp.reserve_capacity(total_cap);
+            }
+        }
+
+        let mut ws =
+            SurrogateWorkspace::with_capacity(total_cap * (self.space.dim() + 1), self.space.dim());
         let mut specs_buf = Vec::with_capacity(self.options.num_constraints);
+        let mut conditioned_pts: Vec<Vec<f64>> =
+            Vec::with_capacity(self.pending.len() + batch_size);
+
+        for pend in &self.pending {
+            let pu = &pend.unit_point;
+
+            let near_obs_or_cond = self
+                .observations
+                .iter()
+                .map(|o| o.unit.as_slice())
+                .chain(conditioned_pts.iter().map(Vec::as_slice))
+                .any(|existing| l2_dist_sq(existing, pu) < 1e-12);
+
+            if !near_obs_or_cond {
+                if let Ok(pred) = fantasy_obj.predict_with_workspace(pu, &mut ws) {
+                    match &mut fantasy_obj {
+                        SurrogateModel::Gp(gp) => {
+                            let _ = gp.append_observation(pu, pred.mean, &mut ws);
+                        }
+                        SurrogateModel::Gek(gek) => {
+                            if let Ok(pg) = gek.predict_with_gradient(pu) {
+                                let _ = gek.append_site(pu, pg.mean, &pg.mean_grad, &mut ws);
+                            }
+                        }
+                        SurrogateModel::Nystrom(_) => {}
+                    }
+                }
+
+                for cg in &mut fantasy_cons {
+                    if let SurrogateModel::Gp(gp) = cg
+                        && let Ok(cp) = gp.predict_with_workspace(pu, &mut ws)
+                    {
+                        let _ = gp.append_observation(pu, cp.mean, &mut ws);
+                    }
+                }
+
+                conditioned_pts.push(pu.clone());
+            }
+        }
 
         while out.len() < batch_size {
             let acq_seed = self.rng.next_u64();
-            let (raw_cand_u, _) = maximize_acquisition(
-                &fantasy_obj,
-                &fantasy_cons,
-                best_feas,
-                self.options.acquisition,
-                &lo,
-                &hi,
-                &extra_seeds,
-                self.options.acq_options,
-                acq_seed,
-            )?;
+
+            let raw_cand_u = if let Some(qlog_mode) = self.qlog_ei_mode
+                && fantasy_cons.is_empty()
+                && let SurrogateModel::Gp(ref base_gp) = base_obj
+            {
+                let mut q_opts = match qlog_mode {
+                    QLogEiMode::Standard(o) | QLogEiMode::Noisy(o) => o,
+                };
+                q_opts.seed = acq_seed;
+                let pend_refs: Vec<&[f64]> = self
+                    .pending
+                    .iter()
+                    .map(|c| c.unit_point.as_slice())
+                    .collect();
+                let target_best = match qlog_mode {
+                    QLogEiMode::Standard(_) => Some(best_feas.unwrap_or(0.0)),
+                    QLogEiMode::Noisy(_) => None,
+                };
+                let (u_best, _) = maximize_qlog_ei_candidate(
+                    base_gp,
+                    &pend_refs,
+                    target_best,
+                    &lo,
+                    &hi,
+                    self.options.acq_options.num_screen_samples.min(256),
+                    self.options.acq_options.num_restarts.min(4),
+                    q_opts,
+                )?;
+                u_best
+            } else {
+                let (u_best, _) = maximize_acquisition(
+                    &fantasy_obj,
+                    &fantasy_cons,
+                    best_feas,
+                    self.options.acquisition,
+                    &lo,
+                    &hi,
+                    &extra_seeds,
+                    self.options.acq_options,
+                    acq_seed,
+                )?;
+                u_best
+            };
 
             // Snap discrete/grid coordinates BEFORE duplicate detection so two continuous
             // proposals in the same rounding cell are caught immediately!
@@ -835,10 +956,16 @@ impl AskTellSolver for BayesianOptimizer {
                     }
                 }
             } else if is_dup(&cand_u) {
-                for j in 0..self.space.dim() {
-                    let span = (hi[j] - lo[j]).max(0.05);
-                    cand_u[j] =
-                        (cand_u[j] + 0.05 * span * self.rng.next_normal()).clamp(lo[j], hi[j]);
+                for _attempt in 0..16_usize {
+                    for j in 0..self.space.dim() {
+                        let span = (hi[j] - lo[j]).max(0.05);
+                        cand_u[j] =
+                            (cand_u[j] + 0.05 * span * self.rng.next_normal()).clamp(lo[j], hi[j]);
+                    }
+
+                    if !is_dup(&cand_u) {
+                        break;
+                    }
                 }
 
                 point = self.space.decode(&cand_u)?;
@@ -856,6 +983,7 @@ impl AskTellSolver for BayesianOptimizer {
                                 let _ = gek.append_site(&cand_u, pg.mean, &pg.mean_grad, &mut ws);
                             }
                         }
+                        SurrogateModel::Nystrom(_) => {}
                     }
                 }
 
@@ -1023,6 +1151,7 @@ impl AskTellSolver for BayesianOptimizer {
                 .iter()
                 .map(SurrogateSnapshot::from_model)
                 .collect(),
+            qlog_ei_mode: self.qlog_ei_mode,
         }
     }
 
@@ -1042,6 +1171,7 @@ impl AskTellSolver for BayesianOptimizer {
             obj_surrogate: None,
             constraint_surrogates: Vec::new(),
             obs_since_refit: cp.obs_since_refit,
+            qlog_ei_mode: cp.qlog_ei_mode,
         };
 
         if bo.observations.len() >= 2 && bo.init_queue.is_empty() {

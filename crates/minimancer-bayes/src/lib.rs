@@ -9,6 +9,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod acquisition;
+pub mod active_subspace;
 pub mod bo;
 pub mod cholesky_inc;
 pub mod high_sigma;
@@ -16,12 +17,20 @@ pub mod mobo;
 mod mobo_boxes;
 pub mod multifidelity;
 pub mod nystrom;
+pub mod pathwise;
+pub mod qlog_acq;
+pub mod qlog_nehvi;
+pub mod robust_gp;
+pub mod saasbo;
 pub mod surrogate;
+pub mod svgp;
+pub mod turbo_m;
 
 pub use acquisition::{
     AcquisitionKind, AcquisitionOptOptions, AcquisitionWorkspace, maximize_acquisition,
     maximize_acquisition_with_workspace,
 };
+pub use active_subspace::{ActiveSubspaceGek, ActiveSubspaceOptions, SubspaceMethod};
 pub use bo::{BayesianOptimizer, BoCheckpoint, BoOptions, TurboOptions};
 pub use broomstick_interpolation::{
     GpFitOptions, GpKernel, GpPrediction, MultiFidelityFitOptions, MultiFidelityGek,
@@ -40,8 +49,25 @@ pub use multifidelity::{
 };
 pub use nystrom::{
     NystromFitReport, NystromGp, NystromGpOptions, NystromPcgWorkspace, NystromSketchKind,
-    NystromSolveMode,
+    NystromSlqOptions, NystromSolveMode,
 };
+pub use pathwise::{PathwiseGpSampler, PathwisePosteriorSample, PathwiseSampleOptions};
+pub use qlog_acq::{
+    QLogEiOptions, eval_qlog_ei, eval_qlog_ei_with_grad, eval_qlog_noisy_ei,
+    eval_qlog_noisy_ei_with_grad, log_h_and_deriv, log_softplus_and_deriv, log_sum_exp,
+    maximize_qlog_ei_candidate,
+};
+pub use qlog_nehvi::{
+    Hyperbox, NdBoxDecomposition, QLogNehviOptions, eval_qlog_ehvi_marginal, eval_qlog_nehvi,
+};
+pub use robust_gp::{
+    HeteroscedasticGp, HeteroscedasticGpOptions, HeteroscedasticPrediction, StudentTGp,
+    StudentTGpOptions,
+};
+pub use saasbo::{SaasBoCheckpoint, SaasBoOptimizer, SaasBoOptions};
 pub use surrogate::{
-    GpGradPrediction, IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace,
+    GpGradPrediction, IncrementalGek, IncrementalGp, JointPosteriorWithGrad, SurrogateModel,
+    SurrogateWorkspace,
 };
+pub use svgp::{VariationalGp, VariationalGpOptions};
+pub use turbo_m::{TurboMCheckpoint, TurboMOptimizer, TurboMOptions};

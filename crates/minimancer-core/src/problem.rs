@@ -718,3 +718,286 @@ where
         self.bounds.as_ref()
     }
 }
+
+/// Contiguous Structure-of-Arrays (`SoA`) batched objective evaluation trait
+/// for zero-gather SIMD / auto-vectorized and parallel evolutionary sweeps.
+///
+/// Input layout `coords_soa` has length `dim * batch_size`, where coordinate
+/// axis `j in 0..dim` across all `batch_size` candidates sits contiguously at
+/// `&coords_soa[j * batch_size .. (j + 1) * batch_size]`.
+pub trait BatchObjective {
+    /// Number of optimization variables $d$.
+    fn dim(&self) -> usize;
+
+    /// Evaluate `batch_size` candidates stored in SoA layout `coords_soa`
+    /// (`len == dim * batch_size`) and write their scalar objective values into
+    /// `values_out` (`len == batch_size`) with zero allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] on wrong slice lengths or propagates
+    /// evaluation errors and non-finite outputs.
+    fn eval_batch_soa(
+        &self,
+        coords_soa: &[f64],
+        batch_size: usize,
+        values_out: &mut [f64],
+    ) -> Result<()>;
+
+    /// Optional componentwise box bounds.
+    #[inline]
+    fn bounds(&self) -> Option<&Bounds> {
+        None
+    }
+}
+
+/// Transpose row-major Array-of-Structures `aos` (`batch_size × dim`) into
+/// contiguous Structure-of-Arrays `soa_out` (`dim × batch_size`) with zero
+/// heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if slice lengths do not equal `batch_size * dim`.
+pub fn transpose_aos_to_soa(
+    aos: &[f64],
+    batch_size: usize,
+    dim: usize,
+    soa_out: &mut [f64],
+) -> Result<()> {
+    let expected = batch_size.saturating_mul(dim);
+
+    if aos.len() != expected || soa_out.len() != expected {
+        return Err(Error::DimensionMismatch {
+            expected,
+            actual: aos.len().min(soa_out.len()),
+        });
+    }
+
+    for j in 0..dim {
+        let dst = &mut soa_out[j * batch_size..(j + 1) * batch_size];
+
+        for (k, slot) in dst.iter_mut().enumerate() {
+            *slot = aos[k * dim + j];
+        }
+    }
+
+    Ok(())
+}
+
+/// Closure adapter implementing [`BatchObjective`] directly over contiguous SoA slices.
+#[derive(Clone, Debug)]
+pub struct FnBatchObjective<F> {
+    dim: usize,
+    bounds: Option<Bounds>,
+    f: F,
+}
+
+impl<F> FnBatchObjective<F>
+where
+    F: Fn(&[f64], usize, &mut [f64]) -> Result<()>,
+{
+    /// Wrap a fallible SoA batch objective closure of dimension `dim`.
+    #[must_use]
+    pub const fn new(dim: usize, f: F) -> Self {
+        Self {
+            dim,
+            bounds: None,
+            f,
+        }
+    }
+
+    /// Attach optional box bounds.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+}
+
+impl<F> BatchObjective for FnBatchObjective<F>
+where
+    F: Fn(&[f64], usize, &mut [f64]) -> Result<()>,
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn eval_batch_soa(
+        &self,
+        coords_soa: &[f64],
+        batch_size: usize,
+        values_out: &mut [f64],
+    ) -> Result<()> {
+        let expected = self.dim.saturating_mul(batch_size);
+
+        if coords_soa.len() != expected || values_out.len() != batch_size {
+            return Err(Error::DimensionMismatch {
+                expected,
+                actual: coords_soa.len(),
+            });
+        }
+
+        (self.f)(coords_soa, batch_size, values_out)?;
+
+        if !values_out.iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn bounds(&self) -> Option<&Bounds> {
+        self.bounds.as_ref()
+    }
+}
+
+/// Adapter lifting any scalar [`Objective`] into a [`BatchObjective`] with a
+/// single reusable point buffer (`O(d)` scratch, zero per-candidate heap allocs).
+pub struct SoaBatchAdapter<'a, P: Objective + ?Sized> {
+    inner: &'a P,
+    scratch: core::cell::RefCell<Vec<f64>>,
+}
+
+impl<'a, P: Objective + ?Sized> SoaBatchAdapter<'a, P> {
+    /// Wrap any scalar [`Objective`] for batched SoA evaluation.
+    #[must_use]
+    pub fn new(inner: &'a P) -> Self {
+        Self {
+            inner,
+            scratch: core::cell::RefCell::new(vec![0.0_f64; inner.dim()]),
+        }
+    }
+}
+
+impl<P: Objective + ?Sized> BatchObjective for SoaBatchAdapter<'_, P> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn eval_batch_soa(
+        &self,
+        coords_soa: &[f64],
+        batch_size: usize,
+        values_out: &mut [f64],
+    ) -> Result<()> {
+        let d = self.inner.dim();
+        let expected = d.saturating_mul(batch_size);
+
+        if coords_soa.len() != expected || values_out.len() != batch_size {
+            return Err(Error::DimensionMismatch {
+                expected,
+                actual: coords_soa.len(),
+            });
+        }
+
+        let mut pt = self
+            .scratch
+            .try_borrow_mut()
+            .map_err(|_| Error::InvalidParameter("re-entrant borrow of SoaBatchAdapter"))?;
+
+        for (k, slot) in values_out.iter_mut().enumerate() {
+            for j in 0..d {
+                pt[j] = coords_soa[j * batch_size + k];
+            }
+
+            let val = self.inner.eval(&pt)?;
+
+            if !val.is_finite() {
+                return Err(Error::NonFinite);
+            }
+
+            *slot = val;
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn bounds(&self) -> Option<&Bounds> {
+        self.inner.bounds()
+    }
+}
+
+/// Parallel [`BatchObjective`] adapter distributing SoA population evaluations
+/// across `cauldrun_scheduler::WorkScheduler` with deterministic ordering.
+#[cfg(feature = "parallel")]
+pub struct CauldrunBatchObjective<'a, P: Objective + Sync + ?Sized> {
+    inner: &'a P,
+    scheduler: &'a cauldrun_scheduler::WorkScheduler,
+    priority: cauldrun_core::JobPriority,
+}
+
+#[cfg(feature = "parallel")]
+impl<'a, P: Objective + Sync + ?Sized> CauldrunBatchObjective<'a, P> {
+    /// Wrap any `Sync` [`Objective`] to evaluate SoA batches in parallel across
+    /// `scheduler` at `priority`.
+    #[must_use]
+    pub const fn new(
+        inner: &'a P,
+        scheduler: &'a cauldrun_scheduler::WorkScheduler,
+        priority: cauldrun_core::JobPriority,
+    ) -> Self {
+        Self {
+            inner,
+            scheduler,
+            priority,
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl<P: Objective + Sync + ?Sized> BatchObjective for CauldrunBatchObjective<'_, P> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn eval_batch_soa(
+        &self,
+        coords_soa: &[f64],
+        batch_size: usize,
+        values_out: &mut [f64],
+    ) -> Result<()> {
+        let d = self.inner.dim();
+        let expected = d.saturating_mul(batch_size);
+
+        if coords_soa.len() != expected || values_out.len() != batch_size {
+            return Err(Error::DimensionMismatch {
+                expected,
+                actual: coords_soa.len(),
+            });
+        }
+
+        let results = self
+            .scheduler
+            .par_map_indexed(batch_size, self.priority, |k, _| {
+                let mut pt = vec![0.0_f64; d];
+
+                for j in 0..d {
+                    pt[j] = coords_soa[j * batch_size + k];
+                }
+
+                let val = self.inner.eval(&pt)?;
+
+                if !val.is_finite() {
+                    return Err(Error::NonFinite);
+                }
+
+                Ok(val)
+            });
+
+        for (slot, res) in values_out.iter_mut().zip(results) {
+            *slot = res?;
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn bounds(&self) -> Option<&Bounds> {
+        self.inner.bounds()
+    }
+}

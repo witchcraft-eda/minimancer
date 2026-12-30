@@ -13,6 +13,7 @@ pub mod certified;
 pub mod cmaes;
 pub mod de;
 mod de_polish;
+pub mod large_cmaes;
 pub mod minimax;
 pub mod nsga2;
 pub mod pipeline;
@@ -29,6 +30,9 @@ pub use certified::{
 };
 pub use cmaes::{CmaEs, CmaEsCheckpoint, CmaEsOptions};
 pub use de::{DeCheckpoint, DeOptions, DeStrategy, DifferentialEvolution};
+pub use large_cmaes::{
+    LmCmaEs, LmCmaEsCheckpoint, LmCmaEsOptions, SepCmaEs, SepCmaEsCheckpoint, SepCmaEsOptions,
+};
 pub use minimancer_core as core;
 pub use minimax::{
     FnRobustObjective, InnerMaximizerKind, RobustMinimaxOptions, RobustMinimaxResult,
