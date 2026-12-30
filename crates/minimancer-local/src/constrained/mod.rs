@@ -19,6 +19,7 @@ pub mod ipopt;
 mod small_qp;
 mod small_sqp;
 pub mod sqp;
+pub mod truncated_sqp;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -29,9 +30,14 @@ use broomstick_core::{Elementary as _, Float as _};
 use minimancer_core::{Bounds, ConstrainedProblem, Error, Result, TerminationReason};
 
 pub use ipopt::{
-    HessianApproximation, InteriorPointOptions, InteriorPointSolver, SparseKktWorkspace,
+    HessianApproximation, InteriorPointOptions, InteriorPointSolver, InteriorPointWorkspace,
+    IpoptStepSummary, SparseKktWorkspace,
 };
 pub use sqp::{SqpOptions, SqpSolver};
+pub use truncated_sqp::{
+    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
+    TruncatedNewtonSqpWorkspace,
+};
 
 /// Complete primal-dual solution and KKT certification returned by [`SqpSolver`]
 /// and [`InteriorPointSolver`].
@@ -303,19 +309,11 @@ pub(crate) fn compute_dense_kkt(view: DenseKktView<'_>) -> (f64, f64, f64) {
     (primal, dual, comp)
 }
 
-/// Powell-damped BFGS symmetric positive-definite update on a dense `n × n`
-/// row-major Hessian approximation `b_mat`:
+/// Zero-allocation Powell-damped BFGS symmetric positive-definite update on a
+/// dense `n × n` row-major Hessian approximation `b_mat` using caller-owned
+/// scratch slices `bs` and `r` of length `n`:
 ///
 /// Ensures $s^\top \hat{y} \ge 0.2 \, s^\top B s$ so $B$ stays strictly SPD.
-pub(crate) fn powell_bfgs_update(b_mat: &mut [f64], n: usize, s: &[f64], y: &[f64]) {
-    let mut bs = vec![0.0_f64; n];
-    let mut r = vec![0.0_f64; n];
-
-    powell_bfgs_update_with_scratch(b_mat, n, s, y, &mut bs, &mut r);
-}
-
-/// Zero-allocation Powell-damped BFGS update using caller-owned scratch slices
-/// `bs` and `r` of length `n`.
 pub(crate) fn powell_bfgs_update_with_scratch(
     b_mat: &mut [f64],
     n: usize,

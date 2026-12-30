@@ -12,6 +12,8 @@ use minimancer_core::{ConstrainedProblem, Result};
 use super::super::{eval_eq_jac, eval_ineq_jac, eval_obj_grad};
 use minimancer_core::SparseEntry;
 
+const MAX_FILTER_ENTRIES: usize = 256;
+
 #[derive(Clone, Copy, Debug)]
 struct FilterEntry {
     theta: f64,
@@ -31,10 +33,16 @@ impl IpoptFilter {
         let theta_min = 1e-4 * theta_0.max(1.0);
 
         Self {
-            entries: Vec::new(),
+            entries: Vec::with_capacity(MAX_FILTER_ENTRIES),
             theta_max,
             theta_min,
         }
+    }
+
+    pub(super) fn reset(&mut self, theta_0: f64) {
+        self.entries.clear();
+        self.theta_max = (1e4 * theta_0.max(1.0)).max(1e4);
+        self.theta_min = 1e-4 * theta_0.max(1.0);
     }
 
     pub(super) fn clear(&mut self) {
@@ -67,6 +75,12 @@ impl IpoptFilter {
 
         self.entries
             .retain(|e| !(e.theta >= new_t && e.phi >= new_p));
+
+        if self.entries.len() == self.entries.capacity() && !self.entries.is_empty() {
+            // Evict oldest entry in place so warm iterations never reallocate!
+            self.entries.remove(0);
+        }
+
         self.entries.push(FilterEntry { theta, phi });
     }
 }

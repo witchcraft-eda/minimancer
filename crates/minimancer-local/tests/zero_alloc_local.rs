@@ -6,11 +6,17 @@ use std::cell::Cell;
 
 use gemmstone_dense::Mat;
 use minimancer_core::{
-    Bounds, ConstrainedProblem, LeastSquaresResidual, NoStop, Objective, Result,
+    Bounds, ConstrainedHvp, ConstrainedProblem, DiagonalPreconditioner, HessianVectorProduct,
+    LeastSquaresResidual, NoStop, Objective, Result, SparseConstrainedProblem, SparseEntry,
 };
 use minimancer_local::{
-    GaussNewtonWorkspace, LbfgsB, LbfgsBOptions, LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace,
-    NelderMead, NelderMeadOptions, NelderMeadWorkspace, SqpOptions, SqpSolver,
+    ColoringKind, GaussNewtonWorkspace, HessianApproximation, InteriorPointOptions,
+    InteriorPointSolver, InteriorPointWorkspace, LbfgsB, LbfgsBOptions, LbfgsBWorkspace,
+    LimitedMemorySr1Options, LimitedMemorySr1TrustRegion, LimitedMemorySr1Workspace, LmOptions,
+    LmSolver, LmWorkspace, NelderMead, NelderMeadOptions, NelderMeadWorkspace,
+    SparseHessianColoring, SparseHessianRecoveryWorkspace, SqpOptions, SqpSolver,
+    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpWorkspace,
+    TrustRegionNewtonCg, TrustRegionNewtonCgOptions, TrustRegionNewtonCgWorkspace, VertexOrdering,
     compute_svd_regularized_step_with_workspace,
 };
 
@@ -465,4 +471,609 @@ fn small_sqp_hs71_performs_zero_per_iteration_heap_allocations() {
         res.value
     );
     assert!(res.kkt_residual < 1e-10, "kkt={}", res.kkt_residual);
+}
+
+struct RosenbrockHvpObj {
+    n: usize,
+}
+
+impl Objective for RosenbrockHvpObj {
+    fn dim(&self) -> usize {
+        self.n
+    }
+
+    fn eval(&self, x: &[f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for i in (0..self.n).step_by(2) {
+            let a = x[i + 1] - x[i] * x[i];
+            let b = 1.0 - x[i];
+            s += 100.0 * a * a + b * b;
+        }
+
+        Ok(s)
+    }
+
+    fn has_gradient(&self) -> bool {
+        true
+    }
+
+    fn eval_with_grad(&self, x: &[f64], g: &mut [f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for i in (0..self.n).step_by(2) {
+            let a = x[i + 1] - x[i] * x[i];
+            let b = 1.0 - x[i];
+            s += 100.0 * a * a + b * b;
+            g[i] = -400.0 * x[i] * a - 2.0 * b;
+            g[i + 1] = 200.0 * a;
+        }
+
+        Ok(s)
+    }
+}
+
+impl HessianVectorProduct for RosenbrockHvpObj {
+    fn eval_hvp(&self, x: &[f64], v: &[f64], hv: &mut [f64]) -> Result<()> {
+        for i in (0..self.n).step_by(2) {
+            let h00 = 1200.0 * x[i] * x[i] - 400.0 * x[i + 1] + 2.0;
+            let h01 = -400.0 * x[i];
+            let h11 = 200.0;
+            hv[i] = h00 * v[i] + h01 * v[i + 1];
+            hv[i + 1] = h01 * v[i] + h11 * v[i + 1];
+        }
+
+        Ok(())
+    }
+}
+
+#[test]
+fn trust_region_newton_cg_and_lsr1_perform_zero_warm_heap_allocations() {
+    // Arrange
+    let n = 32_usize;
+    let prob = RosenbrockHvpObj { n };
+    let mut x0 = vec![0.0_f64; n];
+
+    for i in (0..n).step_by(2) {
+        x0[i] = -1.2;
+        x0[i + 1] = 1.0;
+    }
+
+    let ncg = TrustRegionNewtonCg::new(TrustRegionNewtonCgOptions {
+        grad_tol: 1e-8,
+        max_iterations: 200,
+        ..TrustRegionNewtonCgOptions::default()
+    });
+    let mut ncg_ws = TrustRegionNewtonCgWorkspace::new(n).unwrap();
+    let prec = DiagonalPreconditioner::from_diag(&vec![10.0_f64; n]).unwrap();
+
+    // Act
+    let ncg_sum = assert_zero_allocs("TrustRegionNewtonCg::solve_in_place", || {
+        ncg.solve_in_place_with_preconditioner(&prob, Some(&prec), &x0, &NoStop, &mut ncg_ws)
+            .unwrap()
+    });
+
+    // Assert
+    assert!(ncg_sum.value < 1e-12, "ncg_val={}", ncg_sum.value);
+    assert!(ncg_sum.grad_norm < 1e-8, "ncg_gn={}", ncg_sum.grad_norm);
+
+    // Arrange L-SR1
+    let lsr1 = LimitedMemorySr1TrustRegion::new(LimitedMemorySr1Options {
+        memory: 8,
+        grad_tol: 1e-8,
+        max_iterations: 400,
+        ..LimitedMemorySr1Options::default()
+    });
+    let mut lsr1_ws = LimitedMemorySr1Workspace::new(n, 8).unwrap();
+
+    // Act L-SR1
+    let lsr1_sum = assert_zero_allocs("LimitedMemorySr1TrustRegion::solve_in_place", || {
+        lsr1.solve_in_place(&prob, &x0, &NoStop, &mut lsr1_ws)
+            .unwrap()
+    });
+
+    // Assert L-SR1
+    assert!(lsr1_sum.value < 1e-10, "lsr1_val={}", lsr1_sum.value);
+    assert!(lsr1_sum.grad_norm < 1e-7, "lsr1_gn={}", lsr1_sum.grad_norm);
+}
+
+struct CoupledQuadraticConstrainedHvp {
+    n: usize,
+    m_h: usize,
+}
+
+impl ConstrainedProblem for CoupledQuadraticConstrainedHvp {
+    fn dim(&self) -> usize {
+        self.n
+    }
+
+    fn num_inequalities(&self) -> usize {
+        0
+    }
+
+    fn num_equalities(&self) -> usize {
+        self.m_h
+    }
+
+    fn eval_objective(&self, x: &[f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for (i, &xi) in x.iter().enumerate() {
+            let t = if i % 2 == 0 { 1.0 } else { -0.5 };
+            s += 0.5 * (xi - t) * (xi - t) + 0.02 * xi * xi * xi * xi;
+        }
+
+        Ok(s)
+    }
+
+    fn eval_objective_grad(&self, x: &[f64], g: &mut [f64]) -> Result<f64> {
+        let mut s = 0.0;
+
+        for (i, &xi) in x.iter().enumerate() {
+            let t = if i % 2 == 0 { 1.0 } else { -0.5 };
+            let d = xi - t;
+            let x2 = xi * xi;
+            s += 0.5 * d * d + 0.02 * x2 * x2;
+            g[i] = d + 0.08 * xi * x2;
+        }
+
+        Ok(s)
+    }
+
+    fn eval_inequalities(&self, _x: &[f64], _g: &mut [f64]) -> Result<()> {
+        Ok(())
+    }
+
+    fn eval_equalities(&self, x: &[f64], h: &mut [f64]) -> Result<()> {
+        for k in 0..self.m_h {
+            h[k] = x[2 * k] + x[2 * k + 1] + 0.1 * x[2 * k] * x[2 * k] - 1.0;
+        }
+
+        Ok(())
+    }
+
+    fn has_analytic_derivatives(&self) -> bool {
+        true
+    }
+}
+
+impl ConstrainedHvp for CoupledQuadraticConstrainedHvp {
+    fn eval_lagrangian_hvp(
+        &self,
+        x: &[f64],
+        obj_factor: f64,
+        lambda_h: &[f64],
+        _lambda_g: &[f64],
+        v: &[f64],
+        hv: &mut [f64],
+    ) -> Result<()> {
+        for i in 0..self.n {
+            let mut diag = obj_factor * (1.0 + 0.24 * x[i] * x[i]);
+
+            if i % 2 == 0 && i / 2 < self.m_h {
+                diag += 0.2 * lambda_h[i / 2];
+            }
+
+            hv[i] = diag * v[i];
+        }
+
+        Ok(())
+    }
+
+    fn eval_jvp(&self, x: &[f64], v: &[f64], jh_v: &mut [f64], _jg_v: &mut [f64]) -> Result<()> {
+        for k in 0..self.m_h {
+            jh_v[k] = (1.0 + 0.2 * x[2 * k]) * v[2 * k] + v[2 * k + 1];
+        }
+
+        Ok(())
+    }
+
+    fn eval_vjp(&self, x: &[f64], u_h: &[f64], _u_g: &[f64], jtu: &mut [f64]) -> Result<()> {
+        jtu.fill(0.0);
+
+        for k in 0..self.m_h {
+            jtu[2 * k] = (1.0 + 0.2 * x[2 * k]) * u_h[k];
+            jtu[2 * k + 1] = u_h[k];
+        }
+
+        Ok(())
+    }
+}
+
+#[test]
+fn truncated_newton_sqp_and_sparse_coloring_perform_zero_warm_heap_allocations() {
+    // Arrange TruncatedNewtonSqp
+    let prob = CoupledQuadraticConstrainedHvp { n: 40, m_h: 20 };
+    let sqp = TruncatedNewtonSqp::new(TruncatedNewtonSqpOptions {
+        kkt_tol: 1e-8,
+        max_iterations: 80,
+        ..TruncatedNewtonSqpOptions::default()
+    });
+    let mut ws = TruncatedNewtonSqpWorkspace::new(40, 20, 0).unwrap();
+    let x0 = vec![0.2_f64; 40];
+
+    // Act
+    let sum = assert_zero_allocs("TruncatedNewtonSqp::solve_in_place", || {
+        sqp.solve_in_place(&prob, &x0, &NoStop, &mut ws).unwrap()
+    });
+
+    // Assert
+    assert!(sum.kkt_residual < 1e-7, "kkt={}", sum.kkt_residual);
+
+    // Arrange SparseHessianColoring (Star + Acyclic)
+    let n = 64_usize;
+    let mut pat = Vec::new();
+
+    for i in 0..n {
+        pat.push(SparseEntry::new(i, i));
+
+        if i > 0 {
+            pat.push(SparseEntry::new(i, i - 1));
+        }
+    }
+
+    for kind in [ColoringKind::Star, ColoringKind::Acyclic] {
+        let coloring =
+            SparseHessianColoring::analyze(n, &pat, kind, VertexOrdering::SmallestLast).unwrap();
+        let mut rec_ws = SparseHessianRecoveryWorkspace::new(&coloring);
+        let mut vals = vec![0.0_f64; pat.len()];
+
+        // Act
+        assert_zero_allocs(
+            "SparseHessianColoring::recover_lower_values_in_place",
+            || {
+                coloring
+                    .recover_lower_values_in_place(
+                        |v, hv| {
+                            for i in 0..n {
+                                let mut s = 4.0 * v[i];
+
+                                if i > 0 {
+                                    s -= v[i - 1];
+                                }
+
+                                if i + 1 < n {
+                                    s -= v[i + 1];
+                                }
+
+                                hv[i] = s;
+                            }
+
+                            Ok(())
+                        },
+                        &mut rec_ws,
+                        &mut vals,
+                    )
+                    .unwrap();
+            },
+        );
+
+        // Assert
+        for (entry, &v) in pat.iter().zip(vals.iter()) {
+            let expected = if entry.row == entry.col { 4.0 } else { -1.0 };
+            assert!((v - expected).abs() < 1e-13);
+        }
+    }
+}
+
+struct ZeroAllocSparseNlp {
+    n: usize,
+    m_h: usize,
+    m_g: usize,
+    bounds: Bounds,
+    jac_pat: Vec<SparseEntry>,
+    hess_pat: Vec<SparseEntry>,
+}
+
+impl ZeroAllocSparseNlp {
+    fn new(n: usize) -> Self {
+        let m_h = n / 2;
+        let m_g = n / 4;
+        let bounds = Bounds::new(vec![0.1; n], vec![1.5; n]).unwrap();
+        let mut jac_pat = Vec::with_capacity(2 * m_h + 2 * m_g);
+
+        for k in 0..m_h {
+            jac_pat.push(SparseEntry::new(k, 2 * k));
+            jac_pat.push(SparseEntry::new(k, 2 * k + 1));
+        }
+
+        for j in 0..m_g {
+            jac_pat.push(SparseEntry::new(m_h + j, 4 * j));
+            jac_pat.push(SparseEntry::new(m_h + j, 4 * j + 1));
+        }
+
+        let mut hess_pat = Vec::with_capacity(2 * n - 1);
+
+        for i in 0..n {
+            hess_pat.push(SparseEntry::new(i, i));
+
+            if i > 0 {
+                hess_pat.push(SparseEntry::new(i, i - 1));
+            }
+        }
+
+        Self {
+            n,
+            m_h,
+            m_g,
+            bounds,
+            jac_pat,
+            hess_pat,
+        }
+    }
+}
+
+impl SparseConstrainedProblem for ZeroAllocSparseNlp {
+    fn dim(&self) -> usize {
+        self.n
+    }
+
+    fn num_inequalities(&self) -> usize {
+        self.m_g
+    }
+
+    fn num_equalities(&self) -> usize {
+        self.m_h
+    }
+
+    fn jacobian_pattern(&self) -> &[SparseEntry] {
+        &self.jac_pat
+    }
+
+    fn hessian_lower_pattern(&self) -> &[SparseEntry] {
+        &self.hess_pat
+    }
+
+    fn eval_objective_and_grad(&self, x: &[f64], grad: &mut [f64]) -> Result<f64> {
+        let mut f = 0.0;
+
+        for i in 0..self.n {
+            let t = if i % 2 == 0 { 0.8 } else { 0.3 };
+            let d = x[i] - t;
+            let x2 = x[i] * x[i];
+            f += 0.5 * d * d + 0.01 * x2 * x2;
+            grad[i] = d + 0.04 * x[i] * x2;
+        }
+
+        for i in 1..self.n {
+            let diff = x[i] - x[i - 1];
+            f += 0.05 * diff * diff;
+            grad[i] += 0.1 * diff;
+            grad[i - 1] -= 0.1 * diff;
+        }
+
+        Ok(f)
+    }
+
+    fn eval_constraints(&self, x: &[f64], h: &mut [f64], g: &mut [f64]) -> Result<()> {
+        for k in 0..self.m_h {
+            h[k] = x[2 * k] + x[2 * k + 1] + 0.05 * x[2 * k] * x[2 * k] - 1.1;
+        }
+
+        for j in 0..self.m_g {
+            g[j] = x[4 * j] - 0.5 * x[4 * j + 1] - 0.25;
+        }
+
+        Ok(())
+    }
+
+    fn eval_jacobian_values(&self, x: &[f64], vals: &mut [f64]) -> Result<()> {
+        let mut idx = 0;
+
+        for k in 0..self.m_h {
+            vals[idx] = 1.0 + 0.1 * x[2 * k];
+            vals[idx + 1] = 1.0;
+            idx += 2;
+        }
+
+        for _ in 0..self.m_g {
+            vals[idx] = 1.0;
+            vals[idx + 1] = -0.5;
+            idx += 2;
+        }
+
+        Ok(())
+    }
+
+    fn eval_hessian_values(
+        &self,
+        x: &[f64],
+        obj_f: f64,
+        lh: &[f64],
+        _lg: &[f64],
+        vals: &mut [f64],
+    ) -> Result<()> {
+        let mut idx = 0;
+
+        for (i, &xi) in x.iter().enumerate() {
+            let mut d = obj_f * (1.0 + 0.12 * xi * xi);
+
+            if i > 0 {
+                d += obj_f * 0.1;
+            }
+
+            if i + 1 < self.n {
+                d += obj_f * 0.1;
+            }
+
+            if i % 2 == 0 && i / 2 < self.m_h {
+                d += 0.1 * lh[i / 2];
+            }
+
+            vals[idx] = d;
+            idx += 1;
+
+            if i > 0 {
+                vals[idx] = -0.1 * obj_f;
+                idx += 1;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        Some(&self.bounds)
+    }
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn ipopt_exact_lbfgs_and_lsr1_warm_solves_perform_zero_heap_allocations() {
+    let prob = ZeroAllocSparseNlp::new(64);
+    let x0 = vec![0.4_f64; 64];
+
+    for (label, approx, use_mehrotra) in [
+        ("IPOPT Exact Sparse", HessianApproximation::Auto, false),
+        (
+            "IPOPT Compact L-BFGS",
+            HessianApproximation::LimitedMemoryBfgs { memory: 6 },
+            true,
+        ),
+        (
+            "IPOPT Compact L-SR1",
+            HessianApproximation::LimitedMemorySr1 { memory: 6 },
+            true,
+        ),
+    ] {
+        // Arrange: analyze and warm up SparseLdlt's internal BK buffers once.
+        let solver = InteriorPointSolver::new(InteriorPointOptions {
+            kkt_tol: 1e-8,
+            max_iterations: 150,
+            use_mehrotra,
+            hessian_approximation: approx,
+            ..InteriorPointOptions::default()
+        });
+        let mut ws = InteriorPointWorkspace::for_sparse(&prob, approx).unwrap();
+        let _ = solver
+            .solve_sparse_in_place(&prob, &x0, &NoStop, &mut ws)
+            .unwrap();
+
+        // Act: full warm IPOPT solve must perform strictly 0 heap allocations!
+        let sum = assert_zero_allocs(label, || {
+            solver
+                .solve_sparse_in_place(&prob, &x0, &NoStop, &mut ws)
+                .unwrap()
+        });
+
+        // Assert
+        assert!(
+            sum.kkt_residual < 1e-7,
+            "{label} kkt too large: {:.3e} (iters={})",
+            sum.kkt_residual,
+            sum.iterations
+        );
+    }
+}
+
+struct SparseWaechterBiegler {
+    bounds: Bounds,
+    jac_pat: Vec<SparseEntry>,
+    hess_pat: Vec<SparseEntry>,
+}
+
+impl SparseWaechterBiegler {
+    fn new() -> Self {
+        Self {
+            bounds: Bounds::new(
+                vec![f64::NEG_INFINITY, 0.0, 0.0],
+                vec![f64::INFINITY, f64::INFINITY, f64::INFINITY],
+            )
+            .unwrap(),
+            jac_pat: vec![
+                SparseEntry::new(0, 0),
+                SparseEntry::new(0, 1),
+                SparseEntry::new(1, 0),
+                SparseEntry::new(1, 2),
+            ],
+            hess_pat: vec![SparseEntry::new(0, 0)],
+        }
+    }
+}
+
+impl SparseConstrainedProblem for SparseWaechterBiegler {
+    fn dim(&self) -> usize {
+        3
+    }
+
+    fn num_inequalities(&self) -> usize {
+        0
+    }
+
+    fn num_equalities(&self) -> usize {
+        2
+    }
+
+    fn jacobian_pattern(&self) -> &[SparseEntry] {
+        &self.jac_pat
+    }
+
+    fn hessian_lower_pattern(&self) -> &[SparseEntry] {
+        &self.hess_pat
+    }
+
+    fn eval_objective_and_grad(&self, x: &[f64], grad: &mut [f64]) -> Result<f64> {
+        grad[0] = 1.0;
+        grad[1] = 0.0;
+        grad[2] = 0.0;
+        Ok(x[0])
+    }
+
+    fn eval_constraints(&self, x: &[f64], h: &mut [f64], _g: &mut [f64]) -> Result<()> {
+        h[0] = x[0] * x[0] - x[1] - 1.0;
+        h[1] = x[0] - x[2] - 0.5;
+        Ok(())
+    }
+
+    fn eval_jacobian_values(&self, x: &[f64], vals: &mut [f64]) -> Result<()> {
+        vals[0] = 2.0 * x[0];
+        vals[1] = -1.0;
+        vals[2] = 1.0;
+        vals[3] = -1.0;
+        Ok(())
+    }
+
+    fn eval_hessian_values(
+        &self,
+        _x: &[f64],
+        _obj_f: f64,
+        lh: &[f64],
+        _lg: &[f64],
+        vals: &mut [f64],
+    ) -> Result<()> {
+        vals[0] = 2.0 * lh[0];
+        Ok(())
+    }
+
+    fn bounds(&self) -> Option<&Bounds> {
+        Some(&self.bounds)
+    }
+}
+
+#[test]
+fn ipopt_feasibility_restoration_performs_zero_warm_heap_allocations() {
+    // Arrange
+    let wb = SparseWaechterBiegler::new();
+    let solver = InteriorPointSolver::new(InteriorPointOptions {
+        kkt_tol: 1e-8,
+        max_iterations: 200,
+        ..InteriorPointOptions::default()
+    });
+    let mut ws = InteriorPointWorkspace::for_sparse(&wb, HessianApproximation::Auto).unwrap();
+    let x0 = [-2.0, 1.0, 1.0];
+
+    // Act: full solve including l1 + smooth l2 feasibility restoration must do 0 heap allocs!
+    let sum = assert_zero_allocs("IPOPT Wächter–Biegler Restoration", || {
+        solver
+            .solve_sparse_in_place(&wb, &x0, &NoStop, &mut ws)
+            .unwrap()
+    });
+
+    // Assert
+    assert!(sum.kkt_residual < 1e-7, "kkt={:.3e}", sum.kkt_residual);
+    assert!(
+        sum.restoration_count >= 1,
+        "expected restoration to trigger"
+    );
+    assert!((ws.current_x()[0] - 1.0).abs() < 1e-6);
 }

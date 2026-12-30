@@ -130,6 +130,8 @@ pub enum TerminationReason {
     Cancelled,
     /// Progress stalled without satisfying optimality tolerances.
     Stalled,
+    /// Constraints were certified locally infeasible (e.g. by feasibility restoration).
+    Infeasible,
     /// A numerical breakdown (e.g. non-finite or singular step) prevented further progress.
     NumericalFailure,
 }

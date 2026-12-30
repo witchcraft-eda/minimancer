@@ -26,11 +26,17 @@ pub use minimancer_local as local;
 
 #[cfg(feature = "local")]
 pub use minimancer_local::{
-    Bobyqa, BobyqaOptions, ConstrainedResult, DerivativeCheckOptions, DerivativeCheckReport,
-    DerivativeChecker, GaussNewtonOptions, GaussNewtonSolver, GaussNewtonWorkspace,
-    HessianApproximation, InteriorPointOptions, InteriorPointSolver, LbfgsB, LbfgsBOptions,
-    LbfgsBWorkspace, LmOptions, LmSolver, LmWorkspace, NelderMead, NelderMeadOptions,
-    NelderMeadWorkspace, SparseKktWorkspace, SqpOptions, SqpSolver, SvdStepInfo,
+    Bobyqa, BobyqaOptions, ColoringKind, ConstrainedResult, DerivativeCheckOptions,
+    DerivativeCheckReport, DerivativeChecker, GaussNewtonOptions, GaussNewtonSolver,
+    GaussNewtonWorkspace, HessianApproximation, InteriorPointOptions, InteriorPointSolver,
+    InteriorPointWorkspace, IpoptStepSummary, LbfgsB, LbfgsBOptions, LbfgsBWorkspace,
+    LimitedMemorySr1Options, LimitedMemorySr1StepSummary, LimitedMemorySr1TrustRegion,
+    LimitedMemorySr1Workspace, LmOptions, LmSolver, LmWorkspace, NelderMead, NelderMeadOptions,
+    NelderMeadWorkspace, SparseCompressedPattern, SparseHessianColoring,
+    SparseHessianRecoveryWorkspace, SparseKktWorkspace, SqpOptions, SqpSolver, SvdStepInfo,
+    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
+    TruncatedNewtonSqpWorkspace, TrustRegionNewtonCg, TrustRegionNewtonCgOptions,
+    TrustRegionNewtonCgStepSummary, TrustRegionNewtonCgWorkspace, VertexOrdering,
     compute_svd_regularized_step, compute_svd_regularized_step_slice,
     compute_svd_regularized_step_with_workspace,
 };
@@ -83,12 +89,14 @@ pub use minimancer_bayes::{
 pub use minimancer_core::{
     AdjointEvalStats, AdjointEvalTracker, AdjointObjective, AdjointToConstrainedProblem,
     AdjointToLeastSquares, AdjointToScalarProblem, AskTellSolver, AtomicStop, BestSolution, Bounds,
-    Candidate, ConstrainedProblem, CounterRng, DesignSpace, ESeries, Error, EvalBudget,
-    FnAdjointObjective, FnGradObjective, FnMultiOutputAdjoint, FnObjective,
-    LeastSquaresAdjointObjective, LeastSquaresResidual, MultiFidelityObjective, MultiObjective,
-    MultiOutputAdjointProblem, NoStop, Objective, OptimizationResult, Result,
-    SparseConstrainedProblem, SparseEntry, StopSignal, TerminationReason, TrialEvaluation,
-    TrialStatus, VariableKind, VariableSpec, WeightedAdjointObjective, run_ask_tell_sync,
+    Candidate, ConstrainedHvp, ConstrainedProblem, CounterRng, DesignSpace, DiagonalPreconditioner,
+    ESeries, Error, EvalBudget, FdHvpMode, FdHvpObjective, FnAdjointObjective, FnGradObjective,
+    FnHvpObjective, FnMultiOutputAdjoint, FnObjective, HessianVectorProduct,
+    IdentityPreconditioner, LeastSquaresAdjointObjective, LeastSquaresResidual,
+    MultiFidelityObjective, MultiObjective, MultiOutputAdjointProblem, NoStop, Objective,
+    OptimizationResult, Preconditioner, Result, SparseConstrainedProblem, SparseEntry,
+    SparseToConstrainedHvp, StopSignal, TerminationReason, TrialEvaluation, TrialStatus,
+    VariableKind, VariableSpec, WeightedAdjointObjective, eval_fd_hvp_into, run_ask_tell_sync,
 };
 #[cfg(feature = "parallel")]
 pub use minimancer_core::{CauldrunControl, run_ask_tell_parallel};

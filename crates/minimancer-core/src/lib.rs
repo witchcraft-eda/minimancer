@@ -12,6 +12,7 @@ pub mod adjoint;
 pub mod ask_tell;
 pub mod control;
 pub mod error;
+pub mod hvp;
 pub mod problem;
 pub mod rng;
 pub mod space;
@@ -32,6 +33,11 @@ pub use ask_tell::{
 pub use control::CauldrunControl;
 pub use control::{AtomicStop, EvalBudget, NoStop, StopSignal, TerminationReason};
 pub use error::{Error, Result};
+pub use hvp::{
+    ConstrainedHvp, DiagonalPreconditioner, FdHvpMode, FdHvpObjective, FnHvpObjective,
+    HessianVectorProduct, IdentityPreconditioner, Preconditioner, SparseToConstrainedHvp,
+    eval_fd_hvp_into,
+};
 pub use problem::{
     Bounds, ConstrainedProblem, FnGradObjective, FnObjective, LeastSquaresResidual,
     MultiFidelityObjective, MultiObjective, Objective, SparseConstrainedProblem, SparseEntry,

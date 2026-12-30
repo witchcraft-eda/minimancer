@@ -9,17 +9,26 @@ extern crate alloc;
 extern crate std;
 
 pub mod bobyqa;
+pub mod coloring;
 pub mod constrained;
 pub mod deriv;
 pub mod gauss_newton;
 pub mod lbfgsb;
 pub mod lm;
+pub mod lsr1;
 pub mod nelder_mead;
+pub mod newton_cg;
 
 pub use bobyqa::{Bobyqa, BobyqaOptions, BobyqaWorkspace};
+pub use coloring::{
+    ColoringKind, SparseCompressedPattern, SparseHessianColoring, SparseHessianRecoveryWorkspace,
+    VertexOrdering,
+};
 pub use constrained::{
     ConstrainedResult, HessianApproximation, InteriorPointOptions, InteriorPointSolver,
-    SparseKktWorkspace, SqpOptions, SqpSolver,
+    InteriorPointWorkspace, IpoptStepSummary, SparseKktWorkspace, SqpOptions, SqpSolver,
+    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
+    TruncatedNewtonSqpWorkspace,
 };
 pub use deriv::{DerivativeCheckOptions, DerivativeCheckReport, DerivativeChecker};
 pub use gauss_newton::{
@@ -29,5 +38,13 @@ pub use gauss_newton::{
 };
 pub use lbfgsb::{LbfgsB, LbfgsBOptions, LbfgsBStepSummary, LbfgsBWorkspace};
 pub use lm::{LmOptions, LmSolver, LmStepSummary, LmWorkspace};
+pub use lsr1::{
+    LimitedMemorySr1Options, LimitedMemorySr1StepSummary, LimitedMemorySr1TrustRegion,
+    LimitedMemorySr1Workspace,
+};
 pub use minimancer_core as core;
 pub use nelder_mead::{NelderMead, NelderMeadOptions, NelderMeadStepSummary, NelderMeadWorkspace};
+pub use newton_cg::{
+    TrustRegionNewtonCg, TrustRegionNewtonCgOptions, TrustRegionNewtonCgStepSummary,
+    TrustRegionNewtonCgWorkspace,
+};
