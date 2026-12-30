@@ -10,6 +10,17 @@ extern crate std;
 
 pub use minimancer_core as core;
 
+#[cfg(feature = "conic")]
+pub use minimancer_conic as conic;
+
+#[cfg(feature = "conic")]
+pub use minimancer_conic::{
+    AdmmQpOptions, AdmmQpProblem, AdmmQpResult, AdmmQpSolver, AdmmQpStatus, AdmmQpWorkspace,
+    ConeSpec, ConicIpOptions, ConicIpProblem, ConicIpResult, ConicIpSolver, ConicIpStatus,
+    ConicIpStepSummary, ConicIpWorkspace, CscMatrix, psd_smat, psd_svec, psd_svec_index,
+    psd_triangle_dim,
+};
+
 #[cfg(feature = "local")]
 pub mod adjoint;
 
@@ -33,8 +44,8 @@ pub use minimancer_local::{
     LimitedMemorySr1Options, LimitedMemorySr1StepSummary, LimitedMemorySr1TrustRegion,
     LimitedMemorySr1Workspace, LmOptions, LmSolver, LmWorkspace, NelderMead, NelderMeadOptions,
     NelderMeadWorkspace, SparseCompressedPattern, SparseHessianColoring,
-    SparseHessianRecoveryWorkspace, SparseKktWorkspace, SqpOptions, SqpSolver, SvdStepInfo,
-    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
+    SparseHessianRecoveryWorkspace, SparseKktWorkspace, SqpOptions, SqpQpBackend, SqpSolver,
+    SvdStepInfo, TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
     TruncatedNewtonSqpWorkspace, TrustRegionNewtonCg, TrustRegionNewtonCgOptions,
     TrustRegionNewtonCgStepSummary, TrustRegionNewtonCgWorkspace, VertexOrdering,
     compute_svd_regularized_step, compute_svd_regularized_step_slice,

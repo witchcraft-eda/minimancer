@@ -19,6 +19,7 @@ pub mod ipopt;
 mod small_qp;
 mod small_sqp;
 pub mod sqp;
+mod sqp_admm;
 pub mod truncated_sqp;
 
 use alloc::vec;
@@ -33,7 +34,7 @@ pub use ipopt::{
     HessianApproximation, InteriorPointOptions, InteriorPointSolver, InteriorPointWorkspace,
     IpoptStepSummary, SparseKktWorkspace,
 };
-pub use sqp::{SqpOptions, SqpSolver};
+pub use sqp::{SqpOptions, SqpQpBackend, SqpSolver};
 pub use truncated_sqp::{
     TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
     TruncatedNewtonSqpWorkspace,

@@ -1,0 +1,48 @@
+[package]
+name = "minimancer-conic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["optimization", "qp", "admm", "conic", "sdp", "socp", "no-std"]
+description = "Warm-started sparse ADMM quadratic programming and Clarabel-class homogeneous self-dual conic interior-point solvers (LP, QP, SOCP, SDP with chordal decomposition, and exponential cones)"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std", "sparse"]
+alloc = [
+    "minimancer-core/alloc",
+    "broomstick-core/alloc",
+    "gemmstone-core/alloc",
+    "gemmstone-matrix/alloc",
+    "gemmstone-dense/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "minimancer-core/std",
+    "broomstick-core/std",
+    "gemmstone-core/std",
+    "gemmstone-matrix/std",
+    "gemmstone-dense/std",
+    "serde?/std",
+]
+sparse = ["std", "dep:gemmstone-sparse"]
+serde = ["dep:serde", "minimancer-core/serde"]
+
+[dependencies]
+broomstick-core = { workspace = true, features = ["alloc"] }
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-dense = { workspace = true, features = ["alloc"] }
+gemmstone-matrix = { workspace = true, features = ["alloc"] }
+gemmstone-sparse = { workspace = true, optional = true }
+minimancer-core = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, optional = true, features = ["derive", "alloc"] }

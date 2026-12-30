@@ -17,9 +17,11 @@ use gemmstone_dense::PivotedLdltWorkspace;
 use gemmstone_matrix::{Col, Mat};
 use minimancer_core::{
     AdjointEvalStats, AdjointToConstrainedProblem, ConstrainedProblem, Error,
-    MultiOutputAdjointProblem, Result, StopSignal, TerminationReason,
+    MultiOutputAdjointProblem, Result, SparseConstrainedProblem, StopSignal, TerminationReason,
 };
 
+pub use super::sqp_admm::SqpQpBackend;
+use super::sqp_admm::{AUTO_ADMM_DIM_THRESHOLD, AdmmDenseQpCache, solve_sparse_sqp};
 use super::{
     ConstrainedResult, DenseKktView, compute_dense_kkt, eval_eq_jac, eval_ineq_jac, eval_obj_grad,
     eval_obj_grad_fd_only, powell_bfgs_update_with_scratch, small_qp, small_sqp, validate_x0,
@@ -117,14 +119,51 @@ impl SqpFilter {
 #[derive(Clone, Copy, Debug)]
 pub struct SqpSolver {
     options: SqpOptions,
+    qp_backend: SqpQpBackend,
 }
 
 impl SqpSolver {
-    /// Create a new [`SqpSolver`] with the specified [`SqpOptions`].
+    /// Create a new [`SqpSolver`] with the specified [`SqpOptions`] and
+    /// [`SqpQpBackend::Auto`].
     #[inline]
     #[must_use]
     pub const fn new(options: SqpOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            qp_backend: SqpQpBackend::Auto,
+        }
+    }
+
+    /// Select the QP subproblem solver backend ([`SqpQpBackend::Auto`],
+    /// [`SqpQpBackend::DenseIp`], or [`SqpQpBackend::Admm`]).
+    #[inline]
+    #[must_use]
+    pub const fn with_qp_backend(mut self, backend: SqpQpBackend) -> Self {
+        self.qp_backend = backend;
+        self
+    }
+
+    /// Return the configured [`SqpQpBackend`].
+    #[inline]
+    #[must_use]
+    pub const fn qp_backend(&self) -> SqpQpBackend {
+        self.qp_backend
+    }
+
+    /// Solve a large-scale [`SparseConstrainedProblem`] in $O(\text{nnz})$ memory
+    /// using a single cached, warm-started sparse [`minimancer_conic::AdmmQpWorkspace`]
+    /// (zero dense $n \times n$ matrices and zero symbolic re-analysis across SQP iterations).
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid dimensions, non-finite inputs, or unrecoverable sparse
+    /// KKT/QP linear algebra failures.
+    pub fn solve_sparse<P, S>(&self, problem: &P, x0: &[f64], stop: &S) -> Result<ConstrainedResult>
+    where
+        P: SparseConstrainedProblem + ?Sized,
+        S: StopSignal + ?Sized,
+    {
+        solve_sparse_sqp(&self.options, problem, x0, stop)
     }
 
     /// Solve a [`MultiOutputAdjointProblem`] directly as a constrained nonlinear
@@ -171,9 +210,20 @@ impl SqpSolver {
         let m_g = problem.num_inequalities();
         validate_x0(n, x0)?;
 
-        if n <= small_qp::SMALL_N && m_h + m_g <= small_qp::SMALL_M {
+        if self.qp_backend == SqpQpBackend::Auto
+            && n <= small_qp::SMALL_N
+            && m_h + m_g <= small_qp::SMALL_M
+        {
             return small_sqp::solve_small(&self.options, problem, x0, stop);
         }
+
+        let use_admm = match self.qp_backend {
+            SqpQpBackend::Admm => true,
+            SqpQpBackend::DenseIp => false,
+            SqpQpBackend::Auto => {
+                n > AUTO_ADMM_DIM_THRESHOLD || m_h + m_g > AUTO_ADMM_DIM_THRESHOLD
+            }
+        };
 
         let bounds = problem.bounds();
         let kkt_tol = self.options.kkt_tol.max(1e-14);
@@ -236,7 +286,16 @@ impl SqpSolver {
         // Pre-allocate all per-iteration workspaces once.
         let mut exact_h_buf = vec![0.0_f64; n * n];
         let mut hess_conv = HessianConvexifier::new(n, m_h);
-        let mut qp_ws = ConvexQpWorkspace::new(n, m_h, m_g);
+        let mut qp_ws = if use_admm {
+            None
+        } else {
+            Some(ConvexQpWorkspace::new(n, m_h, m_g))
+        };
+        let mut admm_ws = if use_admm {
+            Some(AdmmDenseQpCache::new(n, m_h, m_g, kkt_tol))
+        } else {
+            None
+        };
 
         let mut d_lower = vec![0.0_f64; n];
         let mut d_upper = vec![0.0_f64; n];
@@ -353,15 +412,30 @@ impl SqpSolver {
 
             // Solve trust-region convex QP subproblem (with elastic feasibility fallback).
             let mut used_elastic = false;
-            let primary_ok = matches!(
-                qp_ws.solve_convex_qp(qp_hess, qp_c, &jh, &h, &jg, &g, &d_lower, &d_upper),
-                Ok(true)
-            );
+            let primary_ok = if let Some(admm) = admm_ws.as_mut() {
+                matches!(
+                    admm.solve_primary(qp_hess, qp_c, &jh, &h, &jg, &g, &d_lower, &d_upper, false),
+                    Ok(true)
+                )
+            } else if let Some(dense_qp) = qp_ws.as_mut() {
+                matches!(
+                    dense_qp.solve_convex_qp(qp_hess, qp_c, &jh, &h, &jg, &g, &d_lower, &d_upper),
+                    Ok(true)
+                )
+            } else {
+                false
+            };
 
             if primary_ok {
-                d_step.copy_from_slice(&qp_ws.d);
-                qp_lh.copy_from_slice(&qp_ws.y_h);
-                qp_lg.copy_from_slice(&qp_ws.y_g);
+                if let Some(admm) = admm_ws.as_ref() {
+                    d_step.copy_from_slice(&admm.d);
+                    qp_lh.copy_from_slice(&admm.y_h);
+                    qp_lg.copy_from_slice(&admm.y_g);
+                } else if let Some(dense_qp) = qp_ws.as_ref() {
+                    d_step.copy_from_slice(&dense_qp.d);
+                    qp_lh.copy_from_slice(&dense_qp.y_h);
+                    qp_lg.copy_from_slice(&dense_qp.y_g);
+                }
 
                 if aug_gamma > 0.0 {
                     hess_conv.unshift_lambda_h(&jh, &h, &d_step, aug_gamma, &mut qp_lh);
@@ -369,25 +443,46 @@ impl SqpSolver {
             } else {
                 used_elastic = true;
                 aug_gamma = 0.0;
-                let elastic = solve_elastic_qp(
-                    ElasticQpData {
-                        b_mat: &b_mat,
-                        c_vec: &grad,
-                        jh: &jh,
-                        h: &h,
-                        jg: &jg,
-                        g: &g,
-                        d_lower: &d_lower,
-                        d_upper: &d_upper,
-                    },
-                    penalty.max(100.0),
-                )?;
 
-                d_step.copy_from_slice(&elastic.d);
-                qp_lh.copy_from_slice(&elastic.lambda_h);
-                qp_lg.copy_from_slice(&elastic.lambda_g);
-                qp_ws.z_l.copy_from_slice(&elastic.z_l);
-                qp_ws.z_u.copy_from_slice(&elastic.z_u);
+                if let Some(admm) = admm_ws.as_mut() {
+                    admm.solve_elastic(
+                        &b_mat,
+                        &grad,
+                        &jh,
+                        &h,
+                        &jg,
+                        &g,
+                        &d_lower,
+                        &d_upper,
+                        penalty.max(100.0),
+                    )?;
+                    d_step.copy_from_slice(&admm.d);
+                    qp_lh.copy_from_slice(&admm.y_h);
+                    qp_lg.copy_from_slice(&admm.y_g);
+                } else {
+                    let elastic = solve_elastic_qp(
+                        ElasticQpData {
+                            b_mat: &b_mat,
+                            c_vec: &grad,
+                            jh: &jh,
+                            h: &h,
+                            jg: &jg,
+                            g: &g,
+                            d_lower: &d_lower,
+                            d_upper: &d_upper,
+                        },
+                        penalty.max(100.0),
+                    )?;
+
+                    d_step.copy_from_slice(&elastic.d);
+                    qp_lh.copy_from_slice(&elastic.lambda_h);
+                    qp_lg.copy_from_slice(&elastic.lambda_g);
+
+                    if let Some(dense_qp) = qp_ws.as_mut() {
+                        dense_qp.z_l.copy_from_slice(&elastic.z_l);
+                        dense_qp.z_u.copy_from_slice(&elastic.z_u);
+                    }
+                }
             }
 
             let d_inf = d_step.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
@@ -399,14 +494,21 @@ impl SqpSolver {
             if let Some(b) = bounds {
                 let lo = b.lower();
                 let hi = b.upper();
+                let (raw_zl, raw_zu): (&[f64], &[f64]) = if let Some(admm) = admm_ws.as_ref() {
+                    (&admm.z_l, &admm.z_u)
+                } else if let Some(dense_qp) = qp_ws.as_ref() {
+                    (&dense_qp.z_l, &dense_qp.z_u)
+                } else {
+                    (&[], &[])
+                };
 
                 for i in 0..n {
                     if lo[i].is_finite() && (d_lower[i] - (lo[i] - x[i])).abs() < 1e-10 {
-                        qp_zl[i] = qp_ws.z_l[i];
+                        qp_zl[i] = raw_zl[i];
                     }
 
                     if hi[i].is_finite() && (d_upper[i] - (hi[i] - x[i])).abs() < 1e-10 {
-                        qp_zu[i] = qp_ws.z_u[i];
+                        qp_zu[i] = raw_zu[i];
                     }
                 }
             }
@@ -584,14 +686,35 @@ impl SqpSolver {
                         (&b_mat, &grad)
                     };
 
-                    if matches!(
-                        qp_ws.solve_convex_qp(
-                            soc_hess, soc_c, &jh, &h_soc, &jg, &g_soc, &d_lower, &d_upper
-                        ),
-                        Ok(true)
-                    ) {
+                    let soc_ok = if let Some(admm) = admm_ws.as_mut() {
+                        matches!(
+                            admm.solve_primary(
+                                soc_hess, soc_c, &jh, &h_soc, &jg, &g_soc, &d_lower, &d_upper, true
+                            ),
+                            Ok(true)
+                        )
+                    } else if let Some(dense_qp) = qp_ws.as_mut() {
+                        matches!(
+                            dense_qp.solve_convex_qp(
+                                soc_hess, soc_c, &jh, &h_soc, &jg, &g_soc, &d_lower, &d_upper
+                            ),
+                            Ok(true)
+                        )
+                    } else {
+                        false
+                    };
+
+                    if soc_ok {
+                        let d_soc: &[f64] = if let Some(admm) = admm_ws.as_ref() {
+                            &admm.d
+                        } else if let Some(dense_qp) = qp_ws.as_ref() {
+                            &dense_qp.d
+                        } else {
+                            &d_step
+                        };
+
                         for i in 0..n {
-                            x_trial[i] = x[i] + qp_ws.d[i];
+                            x_trial[i] = x[i] + d_soc[i];
                         }
 
                         if let Some(b) = bounds {

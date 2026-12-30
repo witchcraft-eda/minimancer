@@ -26,8 +26,8 @@ pub use coloring::{
 };
 pub use constrained::{
     ConstrainedResult, HessianApproximation, InteriorPointOptions, InteriorPointSolver,
-    InteriorPointWorkspace, IpoptStepSummary, SparseKktWorkspace, SqpOptions, SqpSolver,
-    TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
+    InteriorPointWorkspace, IpoptStepSummary, SparseKktWorkspace, SqpOptions, SqpQpBackend,
+    SqpSolver, TruncatedNewtonSqp, TruncatedNewtonSqpOptions, TruncatedNewtonSqpStepSummary,
     TruncatedNewtonSqpWorkspace,
 };
 pub use deriv::{DerivativeCheckOptions, DerivativeCheckReport, DerivativeChecker};
