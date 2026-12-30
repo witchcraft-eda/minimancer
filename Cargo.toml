@@ -37,7 +37,7 @@ cauldrun-core = { version = "0.3.2", default-features = false }
 cauldrun-scheduler = "0.3.2"
 gemmstone-core = { version = "0.5.3", default-features = false }
 gemmstone-dense = { version = "0.5.3", default-features = false }
-gemmstone-lowrank = { version = "0.5.3", default-features = false }
+gemmstone-lowrank = { version = "0.5.4", default-features = false }
 gemmstone-matrix = { version = "0.5.3", default-features = false }
 gemmstone-sparse = { version = "0.5.3", default-features = false }
 serde = { version = "1", default-features = false }
