@@ -143,6 +143,48 @@ impl GlobalLocalPipeline {
         self.finish_with_polish(best_opt, global_solver.evaluations(), space, problem, stop)
     }
 
+    /// Execute the global stage in parallel across `cauldrun_scheduler::WorkScheduler`
+    /// governed by a unified [`cauldrun_scheduler::ExecutionContext`] (`JobPriority`,
+    /// `CancelToken`, `Deadline`, `PauseBarrier`, and `LaneCap`), followed by local
+    /// polish honoring the same context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates solver, domain, or objective evaluation errors.
+    #[cfg(feature = "parallel")]
+    pub fn run_parallel_with_context<G, P>(
+        &self,
+        global_solver: &mut G,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        space: &DesignSpace,
+        problem: &P,
+    ) -> Result<PipelineResult>
+    where
+        G: AskTellSolver,
+        P: Objective + Sync + ?Sized,
+    {
+        let best_opt = minimancer_core::run_ask_tell_parallel_with_context(
+            global_solver,
+            scheduler,
+            ctx,
+            self.batch_size,
+            self.global_budget,
+            |cand, _| match problem.eval(&cand.point) {
+                Ok(val) => TrialEvaluation::scalar(cand.id, val),
+                Err(_) => TrialEvaluation::failed(cand.id),
+            },
+        )?;
+
+        self.finish_with_polish(
+            best_opt,
+            global_solver.evaluations(),
+            space,
+            problem,
+            ctx.as_ref(),
+        )
+    }
+
     fn finish_with_polish<P, S>(
         &self,
         best_opt: Option<minimancer_core::BestSolution>,

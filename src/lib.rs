@@ -75,9 +75,9 @@ pub mod distributed;
 
 #[cfg(feature = "cluster")]
 pub use distributed::{
-    CasMemoCache, ClusterBackend, DistributedAskTellDriver, DistributedCheckpointBundle,
-    DistributedOptions, DistributedRunReport, DistributedStats, compute_candidate_cas_key,
-    make_candidate_worker_handler,
+    CasMemoCache, ClusterBackend, DistributedAdaptiveDagReport, DistributedAskTellDriver,
+    DistributedCheckpointBundle, DistributedOptions, DistributedRunReport, DistributedStats,
+    compute_candidate_cas_key, make_candidate_worker_handler,
 };
 
 #[cfg(feature = "bayes")]
@@ -128,4 +128,7 @@ pub use minimancer_core::{
     eval_fd_hvp_into, run_ask_tell_sync, transpose_aos_to_soa,
 };
 #[cfg(feature = "parallel")]
-pub use minimancer_core::{CauldrunBatchObjective, CauldrunControl, run_ask_tell_parallel};
+pub use minimancer_core::{
+    CauldrunBatchObjective, CauldrunControl, CauldrunTaskStop, race_candidates_with_context,
+    run_ask_tell_parallel, run_ask_tell_parallel_with_context,
+};

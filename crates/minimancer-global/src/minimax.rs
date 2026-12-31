@@ -312,6 +312,392 @@ impl RobustMinimaxSolver {
         self.find_worst_case_inner(problem, x, warm_corners, self.options.seed, stop)
     }
 
+    /// Parallel fail-fast continuous worst-corner violation screener over
+    /// `cauldrun_scheduler::WorkScheduler` and [`cauldrun_scheduler::ExecutionContext`].
+    ///
+    /// Searches $\Theta$ for any corner (vertex or continuous interior point)
+    /// violating `f(x, theta) > spec_limit` in two speculative stages:
+    /// 1. Screens box vertices, midpoint, warm corners, and Owen-Sobol interior
+    ///    probes in parallel via
+    ///    [`cauldrun_scheduler::Dispatch::try_for_each_short_circuit`], aborting
+    ///    sibling probe evaluations in `< 1 µs` on the first violation.
+    /// 2. Launches diverse multi-start adversarial local maximizers (`L-BFGS-B` /
+    ///    `BOBYQA`) in parallel via [`cauldrun_scheduler::Dispatch::race`] with
+    ///    [`minimancer_core::CauldrunTaskStop`], aborting all sibling restarts
+    ///    in `< 1 µs` the instant any restart crosses `spec_limit`.
+    ///
+    /// Returns `Ok(Some(corner))` with `corner.worst_value > spec_limit` on
+    /// violation, or `Ok(None)` if all probes and restarts stay `<= spec_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` cancels or expires before finding a
+    /// violation, or rejects invalid dimensions, bounds, or non-finite `spec_limit`.
+    #[cfg(feature = "parallel")]
+    pub fn find_spec_violation_parallel<P>(
+        &self,
+        problem: &P,
+        x: &[f64],
+        spec_limit: f64,
+        warm_corners: &[Vec<f64>],
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    ) -> Result<Option<WorstCaseCorner>>
+    where
+        P: RobustObjective + Sync + ?Sized,
+    {
+        use core::cell::RefCell;
+        use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        enum ProbeAbort {
+            Violated { idx: usize, val: f64 },
+            EvalError(Error),
+            Cancelled,
+        }
+
+        struct SpecHitNegInner<'a, P: RobustObjective + ?Sized> {
+            problem: &'a P,
+            x: &'a [f64],
+            spec_limit: f64,
+            hit: RefCell<Option<(Vec<f64>, f64)>>,
+            evals: core::cell::Cell<usize>,
+        }
+
+        impl<P: RobustObjective + ?Sized> Objective for SpecHitNegInner<'_, P> {
+            fn dim(&self) -> usize {
+                self.problem.uncertainty_dim()
+            }
+
+            fn eval(&self, theta: &[f64]) -> Result<f64> {
+                let val = self.problem.eval(self.x, theta)?;
+                self.evals.set(self.evals.get().saturating_add(1));
+
+                if val.is_finite() && val > self.spec_limit {
+                    *self.hit.borrow_mut() = Some((theta.to_vec(), val));
+                    return Err(Error::Cancelled);
+                }
+
+                Ok(-val)
+            }
+
+            fn has_gradient(&self) -> bool {
+                self.problem.has_theta_gradient()
+            }
+
+            fn eval_with_grad(&self, theta: &[f64], grad_out: &mut [f64]) -> Result<f64> {
+                let val = self.problem.eval_with_theta_grad(self.x, theta, grad_out)?;
+                self.evals.set(self.evals.get().saturating_add(1));
+
+                if val.is_finite() && val > self.spec_limit {
+                    *self.hit.borrow_mut() = Some((theta.to_vec(), val));
+                    return Err(Error::Cancelled);
+                }
+
+                for g in grad_out.iter_mut() {
+                    *g = -*g;
+                }
+
+                Ok(-val)
+            }
+
+            fn bounds(&self) -> Option<&Bounds> {
+                Some(self.problem.uncertainty_bounds())
+            }
+        }
+
+        validate_robust_problem(problem, x)?;
+
+        if !spec_limit.is_finite() {
+            return Err(Error::InvalidParameter("spec_limit must be finite"));
+        }
+
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        let dt = problem.uncertainty_dim();
+        let t_bounds = problem.uncertainty_bounds();
+        let lo = t_bounds.lower();
+        let hi = t_bounds.upper();
+
+        let mut probes: Vec<(Vec<f64>, bool)> = Vec::new();
+
+        if dt <= 5 {
+            let n_verts = 1_usize << dt;
+
+            for mask in 0..n_verts {
+                let mut v = vec![0.0_f64; dt];
+
+                for j in 0..dt {
+                    v[j] = if (mask & (1 << j)) == 0 { lo[j] } else { hi[j] };
+                }
+
+                probes.push((v, true));
+            }
+        } else {
+            let mut rng = CounterRng::new(self.options.seed ^ 0x55AA_1234);
+
+            for k in 0..32_usize {
+                let mut v = vec![0.0_f64; dt];
+
+                for j in 0..dt {
+                    let pick_hi = if k == 0 {
+                        false
+                    } else if k == 1 {
+                        true
+                    } else {
+                        rng.next_f64() >= 0.5
+                    };
+                    v[j] = if pick_hi { hi[j] } else { lo[j] };
+                }
+
+                probes.push((v, true));
+            }
+        }
+
+        probes.push((bounds_midpoint(t_bounds), false));
+
+        for wc in warm_corners {
+            if wc.len() == dt {
+                let mut proj = wc.clone();
+                t_bounds.project_into(&mut proj);
+                probes.push((proj, false));
+            }
+        }
+
+        let n_screen = self.options.inner_screen_samples.max(8);
+        let mut qmc = if dt <= 1024 {
+            OwenSobol::new(dt, self.options.seed).ok()
+        } else {
+            None
+        };
+        let mut rng = CounterRng::new(self.options.seed.wrapping_add(17));
+        let mut unit = vec![0.0_f64; dt];
+
+        for _ in 0..n_screen {
+            if let Some(seq) = qmc.as_mut() {
+                if seq.next_into(&mut unit).is_err() {
+                    for slot in &mut unit {
+                        *slot = rng.next_f64();
+                    }
+                }
+            } else {
+                for slot in &mut unit {
+                    *slot = rng.next_f64();
+                }
+            }
+
+            let mut pt = vec![0.0_f64; dt];
+
+            for j in 0..dt {
+                pt[j] = lo[j] + unit[j] * (hi[j] - lo[j]);
+            }
+
+            probes.push((pt, false));
+        }
+
+        let probe_recorded: Vec<AtomicBool> =
+            (0..probes.len()).map(|_| AtomicBool::new(false)).collect();
+        let probe_vals: Vec<AtomicU64> = (0..probes.len()).map(|_| AtomicU64::new(0)).collect();
+        let probe_eval_count = AtomicUsize::new(0);
+
+        let probe_res = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .on_cancel(|| ProbeAbort::Cancelled)
+            .try_for_each_short_circuit(probes.len(), |idx, task_ctx| {
+                if ctx.check_checkpoint().is_err() {
+                    return Err(ProbeAbort::Cancelled);
+                }
+
+                if task_ctx.is_cancelled() {
+                    return Ok(());
+                }
+
+                match problem.eval(x, &probes[idx].0) {
+                    Ok(val) => {
+                        probe_eval_count.fetch_add(1, Ordering::Relaxed);
+
+                        if !val.is_finite() {
+                            return Err(ProbeAbort::EvalError(Error::NonFinite));
+                        }
+
+                        probe_vals[idx].store(val.to_bits(), Ordering::Relaxed);
+                        probe_recorded[idx].store(true, Ordering::Release);
+
+                        if val > spec_limit {
+                            return Err(ProbeAbort::Violated { idx, val });
+                        }
+
+                        Ok(())
+                    }
+                    Err(Error::Cancelled) if !ctx.is_cancelled() => Ok(()),
+                    Err(Error::Cancelled) => Err(ProbeAbort::Cancelled),
+                    Err(err) => Err(ProbeAbort::EvalError(err)),
+                }
+            });
+
+        let mut evaluations = probe_eval_count.load(Ordering::Acquire);
+        let mut vertex_only_value = f64::NEG_INFINITY;
+        let mut vertex_theta = vec![0.0_f64; dt];
+        let mut seeds: Vec<(Vec<f64>, f64)> = Vec::with_capacity(probes.len());
+
+        for (idx, (pt, is_vertex)) in probes.iter().enumerate() {
+            if !probe_recorded[idx].load(Ordering::Acquire) {
+                continue;
+            }
+
+            let val = f64::from_bits(probe_vals[idx].load(Ordering::Relaxed));
+
+            if *is_vertex && val > vertex_only_value {
+                vertex_only_value = val;
+                vertex_theta.copy_from_slice(pt);
+            }
+
+            seeds.push((pt.clone(), val));
+        }
+
+        match probe_res {
+            Err((_, ProbeAbort::EvalError(err))) => return Err(err),
+            Err((_, ProbeAbort::Cancelled)) => return Err(Error::Cancelled),
+            Err((_, ProbeAbort::Violated { idx, val })) => {
+                let viol_theta = probes[idx].0.clone();
+
+                if !vertex_only_value.is_finite() {
+                    vertex_only_value = val;
+                    vertex_theta.copy_from_slice(&viol_theta);
+                }
+
+                return Ok(Some(WorstCaseCorner {
+                    theta: viol_theta,
+                    worst_value: val,
+                    vertex_only_value,
+                    vertex_theta,
+                    interior_gap: (val - vertex_only_value).max(0.0),
+                    evaluations,
+                }));
+            }
+            Ok(()) => {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+            }
+        }
+
+        if seeds.is_empty() {
+            return Ok(None);
+        }
+
+        seeds.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let k_restarts = self.options.inner_restarts.max(1).min(seeds.len());
+        let span = bounds_min_span(t_bounds).max(1e-4);
+        let min_sep2 = (0.05 * span) * (0.05 * span);
+        let mut chosen: Vec<&[f64]> = Vec::with_capacity(k_restarts);
+
+        for (pt, _) in &seeds {
+            if chosen.len() >= k_restarts {
+                break;
+            }
+
+            if chosen.iter().all(|c| dist_sq(c, pt) >= min_sep2) {
+                chosen.push(pt.as_slice());
+            }
+        }
+
+        if chosen.is_empty() {
+            chosen.push(seeds[0].0.as_slice());
+        }
+
+        let lbfgs = LbfgsB::new(LbfgsBOptions {
+            max_iterations: self.options.inner_max_iters.max(20),
+            grad_tol: 1e-8,
+            ftol: 1e-13,
+            ..LbfgsBOptions::default()
+        });
+        let bobyqa = Bobyqa::new(BobyqaOptions {
+            rho_beg: (0.25 * span).clamp(1e-4, 0.5),
+            rho_end: 1e-7,
+            max_evaluations: (self.options.inner_max_iters * (dt + 2)).clamp(80, 1200),
+            max_iterations: (self.options.inner_max_iters * (dt + 2)).clamp(80, 1200),
+            ..BobyqaOptions::default()
+        });
+
+        let restart_evals = AtomicUsize::new(0);
+        let winner = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .race(chosen.len(), |idx, task_ctx| {
+                if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                    return None;
+                }
+
+                let start = chosen[idx];
+                let stop = minimancer_core::CauldrunTaskStop::new(ctx);
+                let obj = SpecHitNegInner {
+                    problem,
+                    x,
+                    spec_limit,
+                    hit: RefCell::new(None),
+                    evals: core::cell::Cell::new(0),
+                };
+
+                let check_solver_res =
+                    |res: Result<minimancer_core::OptimizationResult>| -> Option<(Vec<f64>, f64)> {
+                        if let Some(hit) = obj.hit.borrow_mut().take() {
+                            return Some(hit);
+                        }
+
+                        if let Ok(r) = res {
+                            let val = -r.value;
+
+                            if val.is_finite() && val > spec_limit {
+                                return Some((r.x, val));
+                            }
+                        }
+
+                        None
+                    };
+
+                let found = match self.options.inner_solver {
+                    InnerMaximizerKind::LbfgsB => check_solver_res(lbfgs.solve(&obj, start, &stop)),
+                    InnerMaximizerKind::Bobyqa => {
+                        check_solver_res(bobyqa.solve(&obj, start, &stop))
+                    }
+                    InnerMaximizerKind::Hybrid => check_solver_res(lbfgs.solve(&obj, start, &stop))
+                        .or_else(|| {
+                            if idx < 2 && !stop.is_cancelled() {
+                                check_solver_res(bobyqa.solve(&obj, start, &stop))
+                            } else {
+                                None
+                            }
+                        }),
+                };
+
+                restart_evals.fetch_add(obj.evals.get(), Ordering::Relaxed);
+                found
+            });
+
+        evaluations = evaluations.saturating_add(restart_evals.load(Ordering::Acquire));
+
+        if let Some((_, (viol_theta, val))) = winner {
+            return Ok(Some(WorstCaseCorner {
+                theta: viol_theta,
+                worst_value: val,
+                vertex_only_value,
+                vertex_theta,
+                interior_gap: (val - vertex_only_value).max(0.0),
+                evaluations,
+            }));
+        }
+
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        Ok(None)
+    }
+
     /// Mathematically certify the exact continuous worst-case corner over $\Theta \subset \mathbb{R}^D$
     /// for a fixed design using [`CertifiedGlobalMinimizer::maximize`], proving no hidden
     /// interior corner can escape detection.

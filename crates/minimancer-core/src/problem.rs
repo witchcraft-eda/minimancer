@@ -922,12 +922,14 @@ impl<P: Objective + ?Sized> BatchObjective for SoaBatchAdapter<'_, P> {
 }
 
 /// Parallel [`BatchObjective`] adapter distributing SoA population evaluations
-/// across `cauldrun_scheduler::WorkScheduler` with deterministic ordering.
+/// across `cauldrun_scheduler::WorkScheduler` with deterministic ordering and
+/// optional [`cauldrun_scheduler::ExecutionContext`] propagation.
 #[cfg(feature = "parallel")]
 pub struct CauldrunBatchObjective<'a, P: Objective + Sync + ?Sized> {
     inner: &'a P,
     scheduler: &'a cauldrun_scheduler::WorkScheduler,
     priority: cauldrun_core::JobPriority,
+    exec_ctx: Option<alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>>,
 }
 
 #[cfg(feature = "parallel")]
@@ -944,6 +946,26 @@ impl<'a, P: Objective + Sync + ?Sized> CauldrunBatchObjective<'a, P> {
             inner,
             scheduler,
             priority,
+            exec_ctx: None,
+        }
+    }
+
+    /// Wrap any `Sync` [`Objective`] to evaluate SoA batches in parallel across
+    /// `scheduler` governed by `ctx` (`JobPriority`, `CancelToken`, `Deadline`,
+    /// `PauseBarrier`, and `LaneCap`).
+    #[must_use]
+    pub fn with_context(
+        inner: &'a P,
+        scheduler: &'a cauldrun_scheduler::WorkScheduler,
+        ctx: alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    ) -> Self {
+        let priority = ctx.priority();
+
+        Self {
+            inner,
+            scheduler,
+            priority,
+            exec_ctx: Some(ctx),
         }
     }
 }
@@ -971,27 +993,52 @@ impl<P: Objective + Sync + ?Sized> BatchObjective for CauldrunBatchObjective<'_,
             });
         }
 
-        let results = self
-            .scheduler
-            .par_map_indexed(batch_size, self.priority, |k, _| {
-                let mut pt = vec![0.0_f64; d];
+        let eval_slot = |k: usize| -> Result<f64> {
+            let mut pt = vec![0.0_f64; d];
 
-                for j in 0..d {
-                    pt[j] = coords_soa[j * batch_size + k];
-                }
+            for j in 0..d {
+                pt[j] = coords_soa[j * batch_size + k];
+            }
 
-                let val = self.inner.eval(&pt)?;
+            let val = self.inner.eval(&pt)?;
 
-                if !val.is_finite() {
-                    return Err(Error::NonFinite);
-                }
+            if !val.is_finite() {
+                return Err(Error::NonFinite);
+            }
 
-                Ok(val)
-            });
+            Ok(val)
+        };
 
-        for (slot, res) in values_out.iter_mut().zip(results) {
-            *slot = res?;
-        }
+        let results = if let Some(ref ctx) = self.exec_ctx {
+            if ctx.check_checkpoint().is_err() {
+                return Err(Error::Cancelled);
+            }
+
+            self.scheduler
+                .with_context(ctx)
+                .grain(1)
+                .on_cancel(|| Error::Cancelled)
+                .try_map_index(batch_size, |k, task_ctx| {
+                    if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+
+                    eval_slot(k)
+                })?
+        } else {
+            let mapped = self
+                .scheduler
+                .par_map_indexed(batch_size, self.priority, |k, _| eval_slot(k));
+            let mut vals = Vec::with_capacity(batch_size);
+
+            for res in mapped {
+                vals.push(res?);
+            }
+
+            vals
+        };
+
+        values_out.copy_from_slice(&results);
 
         Ok(())
     }

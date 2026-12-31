@@ -475,6 +475,50 @@ impl BayesianBackfitter {
         self.summarize_chains(posterior.bounds(), map_theta, map_lp, raw_reports)
     }
 
+    /// Run MAP warm-start followed by **parallel** multi-chain `NUTS` / `HMC`
+    /// governed by a unified [`cauldrun_scheduler::ExecutionContext`]
+    /// (`JobPriority`, `CancelToken`, `Deadline`, `PauseBarrier`, and `LaneCap`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` cancels or expires, or rejects
+    /// invalid dimensions/options, non-finite posterior evaluations, or MCMC failures.
+    #[cfg(feature = "parallel")]
+    pub fn fit_parallel_with_context<P>(
+        &self,
+        posterior: &P,
+        initial: &[f64],
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    ) -> Result<BackfitResult>
+    where
+        P: LogPosterior + Sync + ?Sized,
+    {
+        self.options.validate()?;
+
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        let (z_map, map_theta, map_lp) =
+            self.compute_map_warm_start(posterior, initial, ctx.as_ref())?;
+        let chain_inits = self.build_chain_inits(&z_map);
+
+        let raw_reports = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .on_cancel(|| Error::Cancelled)
+            .try_map_index(chain_inits.len(), |c_idx, task_ctx| {
+                if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
+                self.run_single_chain(posterior, &chain_inits[c_idx], c_idx)
+            })?;
+
+        self.summarize_chains(posterior.bounds(), map_theta, map_lp, raw_reports)
+    }
+
     fn compute_map_warm_start<P, S>(
         &self,
         posterior: &P,

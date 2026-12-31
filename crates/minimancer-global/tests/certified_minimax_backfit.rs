@@ -690,3 +690,199 @@ fn bayesian_backfitter_sbc_calibration_matches_exact_gaussian_posterior_for_nuts
         }
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn cr33_minimax_spec_violation_race_and_certified_bnb_short_circuit_and_deadline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use cauldrun_scheduler::{ExecutionContext, WorkScheduler, current_lane_cap};
+    use minimancer_core::{DesignSpace, Error, FnObjective, TerminationReason};
+    use minimancer_global::{DeOptions, DifferentialEvolution, GlobalLocalPipeline, LocalPolish};
+
+    // Arrange
+    let sched = WorkScheduler::isolated(4);
+    let ctx = ExecutionContext::interactive()
+        .with_timeout(Duration::from_secs(10))
+        .into_arc();
+
+    // 1. RobustMinimaxSolver::find_spec_violation_parallel: hidden interior peak missed by vertices!
+    //    On theta in [-1, 1]^2: f(x, theta) = 1.6 * exp(-18 * ((t0 - 0.13)^2 + (t1 + 0.17)^2)).
+    //    At all 4 vertices, f < 0.01, while interior peak at (0.13, -0.17) reaches 1.60 > spec_limit 1.25.
+    let hidden_peak = FnRobustObjective::new(
+        Bounds::new(vec![0.0], vec![1.0]).unwrap(),
+        Bounds::new(vec![-1.0, -1.0], vec![1.0, 1.0]).unwrap(),
+        |_x, theta| {
+            let d0 = theta[0] - 0.13;
+            let d1 = theta[1] + 0.17;
+            Ok(1.6 * (-18.0 * (d0 * d0 + d1 * d1)).exp())
+        },
+    );
+    let minimax = RobustMinimaxSolver::new(RobustMinimaxOptions {
+        inner_screen_samples: 12,
+        inner_restarts: 4,
+        inner_max_iters: 60,
+        ..RobustMinimaxOptions::default()
+    });
+
+    let violation = minimax
+        .find_spec_violation_parallel(&hidden_peak, &[0.5], 1.25, &[], &sched, &ctx)
+        .unwrap()
+        .expect("must discover hidden interior spec violation > 1.25");
+
+    assert!(violation.worst_value > 1.25);
+    assert!(violation.vertex_only_value < 0.1);
+    assert!(violation.interior_gap > 1.1);
+
+    // Safe spec_limit above global peak returns Ok(None).
+    let no_viol = minimax
+        .find_spec_violation_parallel(&hidden_peak, &[0.5], 2.0, &[], &sched, &ctx)
+        .unwrap();
+    assert!(no_viol.is_none());
+
+    // Expired ExecutionContext returns Err(Error::Cancelled).
+    let expired_ctx = ExecutionContext::interactive()
+        .with_timeout(Duration::ZERO)
+        .into_arc();
+    assert!(matches!(
+        minimax.find_spec_violation_parallel(&hidden_peak, &[0.5], 1.25, &[], &sched, &expired_ctx),
+        Err(Error::Cancelled)
+    ));
+
+    // 2. CertifiedGlobalMinimizer::certify_lower_bound_parallel short-circuits on counterexample!
+    let domain = [
+        Interval::from_bounds(-2.0, 2.0).unwrap(),
+        Interval::from_bounds(-1.0, 1.0).unwrap(),
+    ];
+    let six_hump = |x: &[MultiTaylorModel<f64, 2, 2>; 2]| {
+        let x1 = &x[0];
+        let x2 = &x[1];
+        let x1_2 = x1.square();
+        let x1_4 = x1_2.square();
+        let x2_2 = x2.square();
+
+        let c4 = MultiTaylorModel::constant(4.0)?;
+        let c21 = MultiTaylorModel::constant(2.1)?;
+        let c3_inv = MultiTaylorModel::constant(1.0 / 3.0)?;
+        let c_neg4 = MultiTaylorModel::constant(-4.0)?;
+
+        let t1 = &((&c4 - &(&c21 * &x1_2)) + (&c3_inv * &x1_4)) * &x1_2;
+        let t2 = x1 * x2;
+        let t3 = &(&c_neg4 + &(&c4 * &x2_2)) * &x2_2;
+
+        Ok((&t1 + &t2) + t3)
+    };
+    let cert_solver = CertifiedGlobalMinimizer::new(
+        CertifiedGlobalOptions::default()
+            .with_tolerances(1e-6, 1e-6)
+            .with_max_boxes(10_000)
+            .with_parallel_batch_size(8),
+    );
+
+    // Certify safe bound: f(x) >= -1.5 everywhere (exact min is -1.0316).
+    let safe = cert_solver
+        .certify_lower_bound_parallel(domain, -1.5, &sched, &ctx, EvalBudget::default(), six_hump)
+        .unwrap();
+    assert!(safe.lower_bound() >= -1.5);
+    assert_eq!(safe.termination, TerminationReason::TargetReached);
+
+    // Counterexample short-circuit: bound -0.5 is violated since f* = -1.0316 < -0.5.
+    let counterex = cert_solver
+        .certify_lower_bound_parallel(domain, -0.5, &sched, &ctx, EvalBudget::default(), six_hump)
+        .unwrap();
+    assert!(counterex.upper_bound() < -0.5);
+    assert_eq!(counterex.termination, TerminationReason::TargetReached);
+
+    // 3. CertifiedGlobalMinimizer::minimize_parallel_with_context stays mathematically sound under deadline!
+    let exact_min = -1.031_628_453_489_877_4;
+    let short_bnb_ctx = ExecutionContext::interactive()
+        .with_lane_cap(2)
+        .with_timeout(Duration::from_millis(25))
+        .into_arc();
+    let seen_bnb_cap = AtomicBool::new(false);
+    let bnb_dl = cert_solver
+        .minimize_parallel_with_context(
+            domain,
+            &sched,
+            &short_bnb_ctx,
+            EvalBudget::default(),
+            |x| {
+                if current_lane_cap() == Some(2) {
+                    seen_bnb_cap.store(true, Ordering::Relaxed);
+                }
+
+                thread::sleep(Duration::from_millis(2));
+                six_hump(x)
+            },
+        )
+        .unwrap();
+
+    assert_eq!(bnb_dl.termination, TerminationReason::Cancelled);
+    assert!(
+        bnb_dl.value_enclosure.contains(exact_min),
+        "deadline-stopped certified enclosure {:?} must still contain exact_min={exact_min}",
+        bnb_dl.value_enclosure
+    );
+    assert!(seen_bnb_cap.load(Ordering::Relaxed));
+
+    // 4. GlobalLocalPipeline::run_parallel_with_context & BayesianBackfitter::fit_parallel_with_context.
+    let capped_ctx = ExecutionContext::interactive()
+        .with_lane_cap(2)
+        .with_timeout(Duration::from_secs(10))
+        .into_arc();
+    let pipe_cap = AtomicUsize::new(0);
+    let space = DesignSpace::unit_cube(2).unwrap();
+    let mut de = DifferentialEvolution::new(
+        space.clone(),
+        DeOptions {
+            population_size: 12,
+            seed: 99,
+            ..DeOptions::default()
+        },
+    )
+    .unwrap();
+    let quad = FnObjective::new(2, |x| {
+        if let Some(c) = current_lane_cap() {
+            pipe_cap.store(c, Ordering::Relaxed);
+        }
+
+        Ok((x[0] - 0.3).powi(2) + (x[1] - 0.7).powi(2))
+    });
+    let pipe = GlobalLocalPipeline::new(12, EvalBudget::max_evaluations(36), LocalPolish::None);
+    let pipe_res = pipe
+        .run_parallel_with_context(&mut de, &sched, &capped_ctx, &space, &quad)
+        .unwrap();
+
+    assert_eq!(pipe_cap.load(Ordering::Relaxed), 2);
+    assert!(pipe_res.value < 0.05);
+
+    let bf = BayesianBackfitter::new(BackfitOptions {
+        num_chains: 2,
+        num_warmup: 40,
+        num_samples: 40,
+        seed: 7,
+        ..BackfitOptions::default()
+    });
+    let bf_res = bf
+        .fit_parallel_with_context(
+            &CorrelatedGaussianPosterior,
+            &[0.5, -1.5, 0.2],
+            &sched,
+            &capped_ctx,
+        )
+        .unwrap();
+    assert_eq!(bf_res.chains.len(), 2);
+
+    // Expired context aborts BayesianBackfitter cleanly with Err(Error::Cancelled).
+    assert!(matches!(
+        bf.fit_parallel_with_context(
+            &CorrelatedGaussianPosterior,
+            &[0.5, -1.5, 0.2],
+            &sched,
+            &expired_ctx,
+        ),
+        Err(Error::Cancelled)
+    ));
+}

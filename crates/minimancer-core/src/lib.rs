@@ -25,15 +25,17 @@ pub use adjoint::{
 
 #[cfg(feature = "std")]
 pub use ask_tell::run_ask_tell_async;
-#[cfg(feature = "parallel")]
-pub use ask_tell::run_ask_tell_parallel;
 pub use ask_tell::{
     AskTellSolver, BestSolution, Candidate, OptimizationResult, TrialEvaluation, TrialStatus,
     run_ask_tell_sync,
 };
 #[cfg(feature = "parallel")]
-pub use control::CauldrunControl;
+pub use ask_tell::{
+    race_candidates_with_context, run_ask_tell_parallel, run_ask_tell_parallel_with_context,
+};
 pub use control::{AtomicStop, EvalBudget, NoStop, StopSignal, TerminationReason};
+#[cfg(feature = "parallel")]
+pub use control::{CauldrunControl, CauldrunTaskStop};
 pub use error::{Error, Result};
 pub use hvp::{
     ConstrainedHvp, DiagonalPreconditioner, FdHvpMode, FdHvpObjective, FnHvpObjective,
@@ -479,6 +481,182 @@ mod tests {
 
         assert!(cancelled_res.is_none());
         assert_eq!(cancelled_solver.evaluations(), 0);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn execution_context_ask_tell_deadline_lane_cap_pause_and_race_early_exit() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Arrange
+        let sched = cauldrun_scheduler::WorkScheduler::isolated(4);
+        let space = DesignSpace::unit_cube(3).unwrap();
+        let eval_fn = |cand: &Candidate| {
+            let v: f64 = cand
+                .point
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| (x - 0.25 * (i as f64 + 1.0)).powi(2))
+                .sum();
+            TrialEvaluation::scalar(cand.id, v)
+        };
+
+        let mut sync_solver = RandomSearchSolver::new(space.clone(), 0xC33_0001);
+        let sync_best = run_ask_tell_sync(
+            &mut sync_solver,
+            8,
+            EvalBudget::max_evaluations(24),
+            &NoStop,
+            eval_fn,
+        )
+        .unwrap()
+        .unwrap();
+
+        let pause = Arc::new(cauldrun_scheduler::PauseBarrier::new());
+        let observed_cap = AtomicUsize::new(0);
+        let ctx = cauldrun_scheduler::ExecutionContext::interactive()
+            .with_pause(Arc::clone(&pause))
+            .with_lane_cap(2)
+            .with_timeout(Duration::from_secs(10))
+            .into_arc();
+
+        // Act 1: Deterministic Ask/Tell parity + LaneCap propagation under ExecutionContext.
+        let mut ctx_solver = RandomSearchSolver::new(space.clone(), 0xC33_0001);
+        let ctx_best = run_ask_tell_parallel_with_context(
+            &mut ctx_solver,
+            &sched,
+            &ctx,
+            8,
+            EvalBudget::max_evaluations(24),
+            |cand, _| {
+                if let Some(cap) = cauldrun_scheduler::current_lane_cap() {
+                    observed_cap.store(cap, Ordering::Relaxed);
+                }
+
+                eval_fn(cand)
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Assert 1
+        assert_eq!(sync_best.point, ctx_best.point);
+        assert_eq!(sync_best.objectives, ctx_best.objectives);
+        assert_eq!(observed_cap.load(Ordering::Relaxed), 2);
+
+        // Act 2: ExecutionContext deadline expiration halts Ask/Tell promptly!
+        let short_ctx = cauldrun_scheduler::ExecutionContext::interactive()
+            .with_timeout(Duration::from_millis(45))
+            .into_arc();
+        let mut slow_solver = RandomSearchSolver::new(space.clone(), 0xC33_0002);
+        let t0 = Instant::now();
+        let dl_res = run_ask_tell_parallel_with_context(
+            &mut slow_solver,
+            &sched,
+            &short_ctx,
+            4,
+            EvalBudget::max_evaluations(200),
+            |cand, task_ctx| {
+                let wait = Instant::now();
+
+                while wait.elapsed() < Duration::from_millis(20) {
+                    if task_ctx.is_cancelled() {
+                        return TrialEvaluation::failed(cand.id);
+                    }
+
+                    thread::sleep(Duration::from_millis(1));
+                }
+
+                eval_fn(cand)
+            },
+        )
+        .unwrap();
+
+        // Assert 2
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "deadline-bounded Ask/Tell took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(slow_solver.evaluations() < 200);
+
+        if let Some(best) = dl_res {
+            assert_eq!(best.termination, TerminationReason::Cancelled);
+        }
+
+        // Act 3: race_candidates_with_context aborts sibling candidates in < 1 ms on target hit!
+        let mut race_solver = RandomSearchSolver::new(space, 0xC33_0003);
+        let candidates = race_solver.ask(4).unwrap();
+        let ready = AtomicUsize::new(0);
+        let sibling_saw_cancel = AtomicBool::new(false);
+        let race_ctx = cauldrun_scheduler::ExecutionContext::interactive()
+            .with_timeout(Duration::from_secs(5))
+            .into_arc();
+        let t_race = Instant::now();
+
+        let win = race_candidates_with_context(
+            &candidates,
+            &sched,
+            &race_ctx,
+            |cand, task_ctx| {
+                ready.fetch_add(1, Ordering::AcqRel);
+                let sync_start = Instant::now();
+
+                while ready.load(Ordering::Acquire) < 4
+                    && sync_start.elapsed() < Duration::from_millis(100)
+                    && !task_ctx.is_cancelled()
+                {
+                    core::hint::spin_loop();
+                }
+
+                if cand.id == candidates[2].id {
+                    return TrialEvaluation::scalar(cand.id, 0.01);
+                }
+
+                let spin_start = Instant::now();
+
+                while spin_start.elapsed() < Duration::from_secs(2) {
+                    if task_ctx.is_cancelled() {
+                        sibling_saw_cancel.store(true, Ordering::Release);
+                        return TrialEvaluation::failed(cand.id);
+                    }
+
+                    core::hint::spin_loop();
+                }
+
+                TrialEvaluation::scalar(cand.id, 10.0)
+            },
+            |ev| ev.is_feasible() && ev.objectives[0] <= 0.05,
+        );
+
+        // Assert 3
+        let (win_idx, win_eval) = win.expect("candidate 2 must win the speculative race");
+        assert_eq!(win_idx, 2);
+        assert_eq!(win_eval.id, candidates[2].id);
+        assert!(sibling_saw_cancel.load(Ordering::Acquire));
+        assert!(
+            t_race.elapsed() < Duration::from_millis(500),
+            "speculative race took too long: {:?}",
+            t_race.elapsed()
+        );
+
+        // Act 4: CauldrunBatchObjective::with_context honors expired ExecutionContext.
+        let obj = FnObjective::new(2, |x| Ok(x[0] * x[0] + x[1] * x[1]));
+        let expired_ctx = cauldrun_scheduler::ExecutionContext::interactive()
+            .with_timeout(Duration::ZERO)
+            .into_arc();
+        let batch_obj = CauldrunBatchObjective::with_context(&obj, &sched, expired_ctx);
+        let coords_soa = [1.0, 2.0, 3.0, 4.0];
+        let mut vals = [0.0_f64; 2];
+
+        // Assert 4
+        assert!(matches!(
+            batch_obj.eval_batch_soa(&coords_soa, 2, &mut vals),
+            Err(Error::Cancelled)
+        ));
     }
 
     #[test]

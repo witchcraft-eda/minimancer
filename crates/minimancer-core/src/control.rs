@@ -264,6 +264,18 @@ impl<'a> CauldrunControl<'a> {
     pub const fn pause_barrier(&self) -> Option<&'a cauldrun_scheduler::PauseBarrier> {
         self.pause
     }
+
+    /// Construct a [`CauldrunControl`] borrowing the cancellation token (including
+    /// any attached deadline) and optional pause barrier of a `cauldrun`
+    /// [`cauldrun_scheduler::ExecutionContext`].
+    #[inline]
+    #[must_use]
+    pub fn from_execution_context(ctx: &'a cauldrun_scheduler::ExecutionContext) -> Self {
+        Self {
+            cancel: ctx.cancel_token(),
+            pause: ctx.pause_barrier().map(alloc::sync::Arc::as_ref),
+        }
+    }
 }
 
 #[cfg(feature = "parallel")]
@@ -279,6 +291,77 @@ impl StopSignal for CauldrunControl<'_> {
             && pause.is_pause_requested()
         {
             let _guard = pause.enter_active();
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl StopSignal for cauldrun_scheduler::ExecutionContext {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        Self::is_cancelled(self)
+    }
+
+    #[inline]
+    fn wait_if_paused(&self) {
+        let _ = self.check_checkpoint();
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl StopSignal for alloc::sync::Arc<cauldrun_scheduler::ExecutionContext> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        (**self).is_cancelled()
+    }
+
+    #[inline]
+    fn wait_if_paused(&self) {
+        let _ = (**self).check_checkpoint();
+    }
+}
+
+/// [`StopSignal`] adapter for solvers executing inside a `cauldrun` parallel
+/// task (`WorkScheduler::race`, `try_for_each_short_circuit`, or `with_context`).
+///
+/// Combines `< 1 µs` lock-free scoped sibling-abort detection
+/// (`cauldrun_scheduler::is_ambient_cancelled`) with cooperative cancellation,
+/// deadline expiration, and `PauseBarrier` quiescing from an attached
+/// [`cauldrun_scheduler::ExecutionContext`].
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug)]
+pub struct CauldrunTaskStop<'a> {
+    ctx: &'a cauldrun_scheduler::ExecutionContext,
+}
+
+#[cfg(feature = "parallel")]
+impl<'a> CauldrunTaskStop<'a> {
+    /// Wrap `ctx` for cooperative cancellation inside a `cauldrun` worker task.
+    #[inline]
+    #[must_use]
+    pub const fn new(ctx: &'a cauldrun_scheduler::ExecutionContext) -> Self {
+        Self { ctx }
+    }
+
+    /// Borrow the underlying [`cauldrun_scheduler::ExecutionContext`].
+    #[inline]
+    #[must_use]
+    pub const fn execution_context(&self) -> &'a cauldrun_scheduler::ExecutionContext {
+        self.ctx
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl StopSignal for CauldrunTaskStop<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        cauldrun_scheduler::is_ambient_cancelled() || self.ctx.is_cancelled()
+    }
+
+    #[inline]
+    fn wait_if_paused(&self) {
+        if !cauldrun_scheduler::is_ambient_cancelled() {
+            let _ = self.ctx.check_checkpoint();
         }
     }
 }

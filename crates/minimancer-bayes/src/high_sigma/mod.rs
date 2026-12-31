@@ -34,9 +34,9 @@ use crate::bo::l2_dist_sq;
 use crate::surrogate::{IncrementalGek, IncrementalGp, SurrogateModel, SurrogateWorkspace};
 
 #[cfg(feature = "parallel")]
-use cauldrun_scheduler::{JobPriority, WorkScheduler};
+use cauldrun_scheduler::{ExecutionContext, JobPriority, TaskContext, WorkScheduler};
 #[cfg(feature = "parallel")]
-use minimancer_core::run_ask_tell_parallel;
+use minimancer_core::{run_ask_tell_parallel, run_ask_tell_parallel_with_context};
 
 pub use self::screening::{
     HighSigmaScreenWorkspace, StreamingScreenSummary, screen_gp_pool_with_workspace,
@@ -484,6 +484,41 @@ impl ActiveHighSigmaEstimator {
             stop,
             |cand| {
                 let g = limit_state(&cand.point);
+                TrialEvaluation::scalar(cand.id, g)
+            },
+        )?;
+
+        self.report()
+    }
+
+    /// Run the active-learning high-sigma estimation with parallel `cauldrun`
+    /// batch evaluations governed by a unified [`ExecutionContext`]
+    /// (`JobPriority`, `CancelToken`, `Deadline`, `PauseBarrier`, `MemoryBudget`,
+    /// and `LaneCap`) and emit the certified [`HighSigmaReport`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates scheduler, solver, surrogate, or sensitivity-analysis errors.
+    #[cfg(feature = "parallel")]
+    pub fn estimate_parallel_with_context<F>(
+        &mut self,
+        scheduler: &WorkScheduler,
+        ctx: &alloc::sync::Arc<ExecutionContext>,
+        batch_size: usize,
+        limit_state: F,
+    ) -> Result<HighSigmaReport>
+    where
+        F: Fn(&[f64], &mut TaskContext<'_>) -> f64 + Send + Sync,
+    {
+        let budget = EvalBudget::max_evaluations(self.options.max_exact_evaluations);
+        let _ = run_ask_tell_parallel_with_context(
+            self,
+            scheduler,
+            ctx,
+            batch_size.max(1),
+            budget,
+            |cand, task_ctx| {
+                let g = limit_state(&cand.point, task_ctx);
                 TrialEvaluation::scalar(cand.id, g)
             },
         )?;

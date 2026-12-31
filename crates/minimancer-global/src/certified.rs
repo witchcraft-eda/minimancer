@@ -319,9 +319,51 @@ impl CertifiedGlobalMinimizer {
             ParallelWaveCtx {
                 scheduler,
                 priority,
+                exec_ctx: None,
             },
             budget,
             stop,
+            &f_tm,
+            |_, b| Some(b),
+        )
+    }
+
+    /// Deterministic parallel wave-expanded certified global minimization
+    /// governed by a unified [`cauldrun_scheduler::ExecutionContext`]
+    /// (`JobPriority`, `CancelToken`, `Deadline`, `PauseBarrier`, and `LaneCap`).
+    ///
+    /// Even when stopped mid-wave by an expired deadline or cancellation signal,
+    /// retains all unexpanded boxes so the returned [`CertifiedOptimum`] remains
+    /// mathematically sound.
+    ///
+    /// # Errors
+    ///
+    /// Rejects `D == 0`, empty/unbounded boxes, invalid options, or evaluator domain errors.
+    #[cfg(feature = "parallel")]
+    pub fn minimize_parallel_with_context<const D: usize, const ORD: usize, F>(
+        &self,
+        domain: [Interval<f64>; D],
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        budget: EvalBudget,
+        f_tm: F,
+    ) -> Result<CertifiedOptimum<D>>
+    where
+        F: Fn(
+                &[MultiTaylorModel<f64, D, ORD>; D],
+            ) -> core::result::Result<MultiTaylorModel<f64, D, ORD>, EnclosureError>
+            + Sync,
+    {
+        run_bnb_parallel::<D, ORD, _, _, _>(
+            domain,
+            self.options,
+            ParallelWaveCtx {
+                scheduler,
+                priority: ctx.priority(),
+                exec_ctx: Some(ctx),
+            },
+            budget,
+            ctx.as_ref(),
             &f_tm,
             |_, b| Some(b),
         )
@@ -361,11 +403,103 @@ impl CertifiedGlobalMinimizer {
             ParallelWaveCtx {
                 scheduler,
                 priority,
+                exec_ctx: None,
             },
             budget,
             stop,
             &f_tm,
             |root, b| prune_monotonicity_hessian_krawczyk(root, b, &grad_iv, &hess_iv),
+        )
+    }
+
+    /// Deterministic parallel wave-expanded Krawczyk-accelerated certified
+    /// global minimization governed by a unified
+    /// [`cauldrun_scheduler::ExecutionContext`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects `D == 0`, empty/unbounded boxes, invalid options, or evaluator domain errors.
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn minimize_krawczyk_parallel_with_context<const D: usize, const ORD: usize, F, G, H>(
+        &self,
+        domain: [Interval<f64>; D],
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        budget: EvalBudget,
+        f_tm: F,
+        grad_iv: G,
+        hess_iv: H,
+    ) -> Result<CertifiedOptimum<D>>
+    where
+        F: Fn(
+                &[MultiTaylorModel<f64, D, ORD>; D],
+            ) -> core::result::Result<MultiTaylorModel<f64, D, ORD>, EnclosureError>
+            + Sync,
+        G: Fn(&[Interval<f64>; D]) -> [Interval<f64>; D] + Sync,
+        H: Fn(&[Interval<f64>; D]) -> [[Interval<f64>; D]; D] + Sync,
+    {
+        run_bnb_parallel::<D, ORD, _, _, _>(
+            domain,
+            self.options,
+            ParallelWaveCtx {
+                scheduler,
+                priority: ctx.priority(),
+                exec_ctx: Some(ctx),
+            },
+            budget,
+            ctx.as_ref(),
+            &f_tm,
+            |root, b| prune_monotonicity_hessian_krawczyk(root, b, &grad_iv, &hess_iv),
+        )
+    }
+
+    /// Certify whether $f(\mathbf{x}) \ge \text{lower\_bound}$ everywhere on
+    /// `domain` using parallel branch-and-bound with
+    /// [`cauldrun_scheduler::Dispatch::try_for_each_short_circuit`].
+    ///
+    /// - If the certified global lower bound reaches `>= lower_bound`, returns
+    ///   immediately proving no violating point exists anywhere in `domain`
+    ///   (`opt.lower_bound() >= lower_bound`).
+    /// - The instant ANY parallel sub-box evaluation finds a certified
+    ///   counterexample witness $\hat{\mathbf{x}}$ with
+    ///   $\overline{f(\hat{\mathbf{x}})} < \text{lower\_bound}$, sibling sub-box
+    ///   evaluations abort in `< 1 µs` and the returned [`CertifiedOptimum`]
+    ///   carries that counterexample in `witness_point` with
+    ///   `opt.upper_bound() < lower_bound` and [`TerminationReason::TargetReached`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects `D == 0`, non-finite `lower_bound`, empty/unbounded boxes, invalid
+    /// options, or evaluator domain errors.
+    #[cfg(feature = "parallel")]
+    pub fn certify_lower_bound_parallel<const D: usize, const ORD: usize, F>(
+        &self,
+        domain: [Interval<f64>; D],
+        lower_bound: f64,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        budget: EvalBudget,
+        f_tm: F,
+    ) -> Result<CertifiedOptimum<D>>
+    where
+        F: Fn(
+                &[MultiTaylorModel<f64, D, ORD>; D],
+            ) -> core::result::Result<MultiTaylorModel<f64, D, ORD>, EnclosureError>
+            + Sync,
+    {
+        if !lower_bound.is_finite() {
+            return Err(Error::InvalidParameter("lower_bound must be finite"));
+        }
+
+        run_bnb_certify_lower_bound_parallel::<D, ORD, _>(
+            domain,
+            lower_bound,
+            self.options,
+            scheduler,
+            ctx,
+            budget,
+            &f_tm,
         )
     }
 }
@@ -714,6 +848,7 @@ fn effective_box_cap(options: CertifiedGlobalOptions, budget: EvalBudget) -> usi
 struct ParallelWaveCtx<'a> {
     scheduler: &'a cauldrun_scheduler::WorkScheduler,
     priority: cauldrun_core::JobPriority,
+    exec_ctx: Option<&'a alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>>,
 }
 
 #[derive(Clone, Copy)]
@@ -982,6 +1117,7 @@ where
     let ParallelWaveCtx {
         scheduler,
         priority,
+        exec_ctx,
     } = wave_ctx;
 
     validate_domain(&domain)?;
@@ -1122,15 +1258,65 @@ where
         }
 
         let wave_upper = best_upper;
-        let eval_results = scheduler.par_map_indexed(pending_children.len(), priority, |idx, _| {
-            stop.wait_if_paused();
-            let (child_raw, _) = pending_children[idx];
-            eval_child_box::<D, ORD, _, _>(&domain, child_raw, wave_upper, f_tm, &prune)
-        });
+        let eval_results = if let Some(ctx) = exec_ctx {
+            match scheduler.with_context(ctx).grain(1).map_index(
+                pending_children.len(),
+                |idx, task_ctx| {
+                    if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+
+                    let (child_raw, _) = pending_children[idx];
+                    eval_child_box::<D, ORD, _, _>(&domain, child_raw, wave_upper, f_tm, &prune)
+                },
+            ) {
+                Ok(results) => results,
+                Err(_) => {
+                    for &(child_raw, parent_lb) in &pending_children {
+                        let (w, axis) = box_max_width_and_axis(&child_raw);
+                        min_finished_lb = min_finished_lb.min(parent_lb);
+                        finished.push(QueueNode {
+                            lower_bound: parent_lb,
+                            width: w,
+                            split_axis: axis,
+                            bounds: child_raw,
+                        });
+                    }
+
+                    termination = TerminationReason::Cancelled;
+                    break;
+                }
+            }
+        } else {
+            scheduler.par_map_indexed(pending_children.len(), priority, |idx, _| {
+                stop.wait_if_paused();
+                let (child_raw, _) = pending_children[idx];
+                eval_child_box::<D, ORD, _, _>(&domain, child_raw, wave_upper, f_tm, &prune)
+            })
+        };
 
         // Merge wave results in strict deterministic index order!
-        for res in eval_results {
-            let eval = res?;
+        let mut wave_cancelled = false;
+
+        for (idx, res) in eval_results.into_iter().enumerate() {
+            let eval = match res {
+                Ok(ev) => ev,
+                Err(Error::Cancelled) if exec_ctx.is_some() => {
+                    let (child_raw, parent_lb) = pending_children[idx];
+                    let (w, axis) = box_max_width_and_axis(&child_raw);
+                    min_finished_lb = min_finished_lb.min(parent_lb);
+                    finished.push(QueueNode {
+                        lower_bound: parent_lb,
+                        width: w,
+                        split_axis: axis,
+                        bounds: child_raw,
+                    });
+                    wave_cancelled = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
             boxes_evaluated += 1;
 
             if let Some((hi, pt)) = eval.incumbent
@@ -1158,6 +1344,298 @@ where
             } else {
                 heap.push(node);
             }
+        }
+
+        if wave_cancelled {
+            termination = TerminationReason::Cancelled;
+            break;
+        }
+    }
+
+    finalize_certified(
+        heap,
+        finished,
+        BnbSummary {
+            best_upper,
+            witness_point,
+            boxes_evaluated,
+            boxes_pruned,
+            termination,
+        },
+        options,
+    )
+}
+
+#[cfg(feature = "parallel")]
+fn run_bnb_certify_lower_bound_parallel<const D: usize, const ORD: usize, F>(
+    domain: [Interval<f64>; D],
+    lower_bound: f64,
+    options: CertifiedGlobalOptions,
+    scheduler: &cauldrun_scheduler::WorkScheduler,
+    ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    budget: EvalBudget,
+    f_tm: &F,
+) -> Result<CertifiedOptimum<D>>
+where
+    F: Fn(
+            &[MultiTaylorModel<f64, D, ORD>; D],
+        ) -> core::result::Result<MultiTaylorModel<f64, D, ORD>, EnclosureError>
+        + Sync,
+{
+    use std::sync::Mutex;
+
+    enum CertifyAbort<const D: usize> {
+        Counterexample { upper: f64, point: [f64; D] },
+        EvalError(Error),
+        Cancelled,
+    }
+
+    validate_domain(&domain)?;
+    options.validate()?;
+
+    let box_cap = effective_box_cap(options, budget);
+    let mut best_upper = f64::INFINITY;
+    let mut witness_point =
+        box_midpoint(&domain).ok_or(Error::InvalidParameter("domain midpoint unavailable"))?;
+    let mut boxes_evaluated = 0_usize;
+    let mut boxes_pruned = 0_usize;
+
+    if let Ok(iv) = eval_point_certified(&witness_point, f_tm)
+        && let Some(hi) = iv.upper()
+        && hi.is_finite()
+    {
+        best_upper = hi;
+    }
+
+    let mut heap: BinaryHeap<QueueNode<D>> = BinaryHeap::new();
+    let mut finished: Vec<QueueNode<D>> = Vec::new();
+    let mut min_finished_lb = f64::INFINITY;
+
+    let root_eval =
+        eval_child_box::<D, ORD, _, _>(&domain, domain, best_upper, f_tm, &|_, b| Some(b))?;
+    boxes_evaluated += 1;
+
+    if let Some((hi, pt)) = root_eval.incumbent
+        && hi < best_upper
+    {
+        best_upper = hi;
+        witness_point = pt;
+    }
+
+    if !root_eval.pruned {
+        heap.push(QueueNode {
+            lower_bound: root_eval.lower_bound,
+            width: root_eval.width,
+            split_axis: root_eval.split_axis,
+            bounds: root_eval.bounds,
+        });
+    } else {
+        boxes_pruned += 1;
+    }
+
+    let mut termination = TerminationReason::ValueTolerance;
+    let mut pending_children: Vec<([Interval<f64>; D], f64)> =
+        Vec::with_capacity(2 * options.parallel_batch_size);
+
+    while !heap.is_empty() {
+        if ctx.check_checkpoint().is_err() {
+            termination = TerminationReason::Cancelled;
+            break;
+        }
+
+        if best_upper < lower_bound {
+            termination = TerminationReason::TargetReached;
+            break;
+        }
+
+        while let Some(top) = heap.peek() {
+            if top.lower_bound > best_upper {
+                let _ = heap.pop();
+                boxes_pruned += 1;
+            } else {
+                break;
+            }
+        }
+
+        let Some(top) = heap.peek() else {
+            break;
+        };
+
+        let global_lb = min_finished_lb.min(top.lower_bound);
+
+        if global_lb >= lower_bound {
+            termination = TerminationReason::TargetReached;
+            break;
+        }
+
+        if best_upper - global_lb <= options.value_tol {
+            termination = TerminationReason::ValueTolerance;
+            break;
+        }
+
+        if boxes_evaluated >= box_cap {
+            termination = TerminationReason::BudgetExhausted;
+            break;
+        }
+
+        pending_children.clear();
+        let remaining_slots = box_cap.saturating_sub(boxes_evaluated);
+        let max_parents = options.parallel_batch_size.min(remaining_slots.div_ceil(2));
+
+        for _ in 0..max_parents {
+            let Some(item) = heap.pop() else {
+                break;
+            };
+
+            if item.lower_bound > best_upper {
+                boxes_pruned += 1;
+                continue;
+            }
+
+            if item.width <= options.box_tol {
+                min_finished_lb = min_finished_lb.min(item.lower_bound);
+                finished.push(item);
+                continue;
+            }
+
+            let split_axis = if item.bounds[item.split_axis].bisect().is_some() {
+                item.split_axis
+            } else {
+                box_max_width_and_axis(&item.bounds).1
+            };
+
+            let Some((lo_half, hi_half)) = item.bounds[split_axis].bisect() else {
+                min_finished_lb = min_finished_lb.min(item.lower_bound);
+                finished.push(item);
+                continue;
+            };
+
+            let mut left = item.bounds;
+            left[split_axis] = lo_half;
+            let mut right = item.bounds;
+            right[split_axis] = hi_half;
+
+            pending_children.push((left, item.lower_bound));
+
+            if pending_children.len() < remaining_slots {
+                pending_children.push((right, item.lower_bound));
+            } else {
+                let (w, axis) = box_max_width_and_axis(&right);
+                min_finished_lb = min_finished_lb.min(item.lower_bound);
+                finished.push(QueueNode {
+                    lower_bound: item.lower_bound,
+                    width: w,
+                    split_axis: axis,
+                    bounds: right,
+                });
+            }
+        }
+
+        if pending_children.is_empty() {
+            continue;
+        }
+
+        let wave_upper = best_upper;
+        let slots: Vec<Mutex<Option<ChildEval<D>>>> = (0..pending_children.len())
+            .map(|_| Mutex::new(None))
+            .collect();
+
+        let wave_res = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .on_cancel(|| CertifyAbort::Cancelled)
+            .try_for_each_short_circuit(pending_children.len(), |idx, task_ctx| {
+                if ctx.check_checkpoint().is_err() {
+                    return Err(CertifyAbort::Cancelled);
+                }
+
+                if task_ctx.is_cancelled() {
+                    return Ok(());
+                }
+
+                let (child_raw, _) = pending_children[idx];
+                let eval = eval_child_box::<D, ORD, _, _>(
+                    &domain,
+                    child_raw,
+                    wave_upper,
+                    f_tm,
+                    &|_, b| Some(b),
+                )
+                .map_err(CertifyAbort::EvalError)?;
+
+                let counterexample = eval
+                    .incumbent
+                    .filter(|(hi, _)| hi.is_finite() && *hi < lower_bound);
+
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(eval);
+
+                if let Some((upper, point)) = counterexample {
+                    return Err(CertifyAbort::Counterexample { upper, point });
+                }
+
+                Ok(())
+            });
+
+        for (idx, slot) in slots.into_iter().enumerate() {
+            let maybe_eval = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+
+            if let Some(eval) = maybe_eval {
+                boxes_evaluated += 1;
+
+                if let Some((hi, pt)) = eval.incumbent
+                    && hi < best_upper
+                {
+                    best_upper = hi;
+                    witness_point = pt;
+                }
+
+                if eval.pruned || eval.lower_bound > best_upper {
+                    boxes_pruned += 1;
+                    continue;
+                }
+
+                let node = QueueNode {
+                    lower_bound: eval.lower_bound,
+                    width: eval.width,
+                    split_axis: eval.split_axis,
+                    bounds: eval.bounds,
+                };
+
+                if node.width <= options.box_tol {
+                    min_finished_lb = min_finished_lb.min(node.lower_bound);
+                    finished.push(node);
+                } else {
+                    heap.push(node);
+                }
+            } else {
+                let (child_raw, parent_lb) = pending_children[idx];
+                let (w, axis) = box_max_width_and_axis(&child_raw);
+                min_finished_lb = min_finished_lb.min(parent_lb);
+                finished.push(QueueNode {
+                    lower_bound: parent_lb,
+                    width: w,
+                    split_axis: axis,
+                    bounds: child_raw,
+                });
+            }
+        }
+
+        match wave_res {
+            Ok(()) => {}
+            Err((_, CertifyAbort::Counterexample { upper, point })) => {
+                if upper < best_upper {
+                    best_upper = upper;
+                    witness_point = point;
+                }
+
+                termination = TerminationReason::TargetReached;
+                break;
+            }
+            Err((_, CertifyAbort::Cancelled)) => {
+                termination = TerminationReason::Cancelled;
+                break;
+            }
+            Err((_, CertifyAbort::EvalError(err))) => return Err(err),
         }
     }
 

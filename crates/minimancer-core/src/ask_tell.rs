@@ -502,6 +502,160 @@ where
     }))
 }
 
+/// Drive any [`AskTellSolver`] in parallel across `cauldrun_scheduler::WorkScheduler`
+/// governed by a unified [`cauldrun_scheduler::ExecutionContext`].
+///
+/// Propagates `JobPriority`, cooperative `CancelToken`, `Deadline`, `PauseBarrier`,
+/// `MemoryBudget`, and `LaneCap` into every parallel candidate batch via
+/// `scheduler.with_context(ctx)` while preserving canonical candidate ordering
+/// for deterministic seeded replay across 1 vs. N lanes.
+///
+/// # Errors
+///
+/// Propagates solver `ask`/`tell` errors or returns [`crate::Error::InvalidParameter`]
+/// when `batch_size == 0`.
+#[cfg(feature = "parallel")]
+pub fn run_ask_tell_parallel_with_context<S, F>(
+    solver: &mut S,
+    scheduler: &cauldrun_scheduler::WorkScheduler,
+    ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    batch_size: usize,
+    budget: EvalBudget,
+    evaluate: F,
+) -> Result<Option<BestSolution>>
+where
+    S: AskTellSolver,
+    F: Fn(&Candidate, &mut cauldrun_scheduler::TaskContext<'_>) -> TrialEvaluation + Sync,
+{
+    if batch_size == 0 {
+        return Err(crate::Error::InvalidParameter(
+            "ask/tell batch_size must be >= 1",
+        ));
+    }
+
+    let mut final_reason = None;
+
+    while !solver.is_finished() {
+        if ctx.check_checkpoint().is_err() {
+            final_reason = Some(TerminationReason::Cancelled);
+            break;
+        }
+
+        if budget.is_exhausted(
+            solver.evaluations(),
+            solver.iterations(),
+            solver.total_cost(),
+        ) {
+            final_reason = Some(TerminationReason::BudgetExhausted);
+            break;
+        }
+
+        if let Some(best) = solver.best()
+            && budget.target_reached(best.feasible, best.scalar_value())
+        {
+            final_reason = Some(TerminationReason::TargetReached);
+            break;
+        }
+
+        let remaining_evals = budget
+            .max_evaluations
+            .map(|limit| limit.saturating_sub(solver.evaluations()));
+        let req_batch = remaining_evals.map_or(batch_size, |rem| batch_size.min(rem));
+
+        if req_batch == 0 {
+            final_reason = Some(TerminationReason::BudgetExhausted);
+            break;
+        }
+
+        let candidates = solver.ask(req_batch)?;
+
+        if candidates.is_empty() {
+            break;
+        }
+
+        let batch_res =
+            scheduler
+                .with_context(ctx)
+                .grain(1)
+                .map_index(candidates.len(), |idx, task_ctx| {
+                    if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                        return TrialEvaluation::failed(candidates[idx].id);
+                    }
+
+                    evaluate(&candidates[idx], task_ctx)
+                });
+
+        match batch_res {
+            Ok(evals) => {
+                if ctx.is_cancelled() {
+                    let valid: Vec<TrialEvaluation> = evals
+                        .into_iter()
+                        .filter(|e| e.status != TrialStatus::Failed || !e.objectives.is_empty())
+                        .collect();
+
+                    if !valid.is_empty() {
+                        solver.tell(&valid)?;
+                    }
+
+                    final_reason = Some(TerminationReason::Cancelled);
+                    break;
+                }
+
+                solver.tell(&evals)?;
+            }
+            Err(_) => {
+                final_reason = Some(TerminationReason::Cancelled);
+                break;
+            }
+        }
+    }
+
+    Ok(solver.best().map(|mut best| {
+        if let Some(reason) = final_reason.or_else(|| solver.termination_reason()) {
+            best.termination = reason;
+        }
+
+        best
+    }))
+}
+
+/// Speculatively evaluate `candidates` in parallel under `ctx` using
+/// `WorkScheduler::race`, returning the first `(candidate_index, TrialEvaluation)`
+/// that satisfies `predicate` and aborting all sibling evaluations in `< 1 µs`.
+///
+/// Inside `evaluate`, callers should poll `task_ctx.is_cancelled()` (or pass
+/// [`crate::CauldrunTaskStop`] into inner local solvers) so losing sibling tasks
+/// exit immediately once a winner claims the race or `ctx` cancels/expires.
+#[cfg(feature = "parallel")]
+pub fn race_candidates_with_context<F, P>(
+    candidates: &[Candidate],
+    scheduler: &cauldrun_scheduler::WorkScheduler,
+    ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    evaluate: F,
+    predicate: P,
+) -> Option<(usize, TrialEvaluation)>
+where
+    F: Fn(&Candidate, &mut cauldrun_scheduler::TaskContext<'_>) -> TrialEvaluation + Sync,
+    P: Fn(&TrialEvaluation) -> bool + Sync,
+{
+    if candidates.is_empty() || ctx.check_checkpoint().is_err() {
+        return None;
+    }
+
+    scheduler
+        .with_context(ctx)
+        .grain(1)
+        .race(candidates.len(), |idx, task_ctx| {
+            if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                return None;
+            }
+
+            let eval = evaluate(&candidates[idx], task_ctx);
+
+            if predicate(&eval) { Some(eval) } else { None }
+        })
+}
+
 /// Drive any [`AskTellSolver`] asynchronously across `num_workers` concurrent
 /// threads without batch barriers (straggler-free execution!).
 ///

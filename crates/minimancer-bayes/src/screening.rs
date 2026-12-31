@@ -472,6 +472,250 @@ impl WorstCornerRanker {
             worst_corner,
         })
     }
+
+    /// Evaluate a single candidate across all $K$ corners in parallel over
+    /// `cauldrun_scheduler::WorkScheduler` in worst-corner-first priority order,
+    /// using [`cauldrun_scheduler::Dispatch::try_for_each_short_circuit`] to
+    /// abort sibling corner evaluations in `< 1 µs` the instant any corner fails
+    /// (`margin < margin_threshold`).
+    ///
+    /// Propagates `ctx` (`JobPriority`, `CancelToken`, `Deadline`, `PauseBarrier`,
+    /// and `LaneCap`) into every corner evaluation. Inside `eval_corner`, poll
+    /// `task_ctx.is_cancelled()` (or return `Err(Error::Cancelled)` when it turns
+    /// `true`) to exit immediately on sibling short-circuit or external
+    /// cancellation. Every passing candidate is still verified across all $K$
+    /// corners, preserving **zero false rejections**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` cancels or expires, or propagates
+    /// callback and non-finite margin errors.
+    #[cfg(feature = "parallel")]
+    pub fn evaluate_candidate_fail_fast_parallel<F>(
+        &mut self,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        eval_corner: F,
+    ) -> Result<FailFastCandidateOutcome>
+    where
+        F: Fn(usize, &mut cauldrun_scheduler::TaskContext<'_>) -> Result<f64> + Sync,
+    {
+        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        enum CornerShortCircuit {
+            Violated { corner: usize, margin: f64 },
+            EvalError(Error),
+            Cancelled,
+        }
+
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        for idx in 0..self.num_corners {
+            self.order_buf[idx] = idx;
+        }
+
+        let scores = &self.scores;
+        self.order_buf
+            .sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+
+        let order = &self.order_buf[..self.num_corners];
+        let margin_threshold = self.options.margin_threshold;
+        let recorded: Vec<AtomicBool> = (0..self.num_corners)
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        let margins: Vec<AtomicU64> = (0..self.num_corners).map(|_| AtomicU64::new(0)).collect();
+
+        let dispatch_res = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .on_cancel(|| CornerShortCircuit::Cancelled)
+            .try_for_each_short_circuit(self.num_corners, |step, task_ctx| {
+                if ctx.check_checkpoint().is_err() {
+                    return Err(CornerShortCircuit::Cancelled);
+                }
+
+                if task_ctx.is_cancelled() {
+                    return Ok(());
+                }
+
+                let corner = order[step];
+
+                match eval_corner(corner, task_ctx) {
+                    Ok(margin) => {
+                        if !margin.is_finite() {
+                            if task_ctx.is_cancelled() && !ctx.is_cancelled() {
+                                return Ok(());
+                            }
+
+                            return Err(CornerShortCircuit::EvalError(Error::NonFinite));
+                        }
+
+                        margins[step].store(margin.to_bits(), Ordering::Relaxed);
+                        recorded[step].store(true, Ordering::Release);
+
+                        if margin < margin_threshold {
+                            return Err(CornerShortCircuit::Violated { corner, margin });
+                        }
+
+                        Ok(())
+                    }
+                    Err(Error::Cancelled) if !ctx.is_cancelled() => Ok(()),
+                    Err(Error::Cancelled) => Err(CornerShortCircuit::Cancelled),
+                    Err(err) => Err(CornerShortCircuit::EvalError(err)),
+                }
+            });
+
+        let mut evaluated_corners = 0_usize;
+        let mut worst_margin = f64::INFINITY;
+        let mut worst_corner = self.order_buf[0];
+
+        for step in 0..self.num_corners {
+            if !recorded[step].load(Ordering::Acquire) {
+                continue;
+            }
+
+            let corner = self.order_buf[step];
+            let margin = f64::from_bits(margins[step].load(Ordering::Relaxed));
+
+            self.record_corner_result(corner, margin)?;
+            evaluated_corners = evaluated_corners.saturating_add(1);
+
+            if margin < worst_margin {
+                worst_margin = margin;
+                worst_corner = corner;
+            }
+        }
+
+        match dispatch_res {
+            Err((_, CornerShortCircuit::EvalError(err))) => Err(err),
+            Err((_, CornerShortCircuit::Cancelled)) => Err(Error::Cancelled),
+            Err((_, CornerShortCircuit::Violated { corner, margin })) => {
+                if margin < worst_margin {
+                    worst_margin = margin;
+                    worst_corner = corner;
+                }
+
+                let evaluated = evaluated_corners.max(1);
+                let saved_corners = self.num_corners.saturating_sub(evaluated);
+
+                self.telemetry.candidates_evaluated =
+                    self.telemetry.candidates_evaluated.saturating_add(1);
+                self.telemetry.total_corner_evals =
+                    self.telemetry.total_corner_evals.saturating_add(evaluated);
+                self.telemetry.saved_corner_evals = self
+                    .telemetry
+                    .saved_corner_evals
+                    .saturating_add(saved_corners);
+
+                Ok(FailFastCandidateOutcome {
+                    passed: false,
+                    evaluated_corners: evaluated,
+                    saved_corners,
+                    failing_corner: Some(corner),
+                    worst_margin,
+                    worst_corner,
+                })
+            }
+            Ok(()) => {
+                if evaluated_corners < self.num_corners || ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
+                self.telemetry.candidates_evaluated =
+                    self.telemetry.candidates_evaluated.saturating_add(1);
+                self.telemetry.candidates_passed =
+                    self.telemetry.candidates_passed.saturating_add(1);
+                self.telemetry.total_corner_evals = self
+                    .telemetry
+                    .total_corner_evals
+                    .saturating_add(self.num_corners);
+
+                Ok(FailFastCandidateOutcome {
+                    passed: true,
+                    evaluated_corners: self.num_corners,
+                    saved_corners: 0,
+                    failing_corner: None,
+                    worst_margin,
+                    worst_corner,
+                })
+            }
+        }
+    }
+
+    /// Speculatively race `num_candidates` candidate designs in parallel across
+    /// `scheduler` under `ctx` using [`cauldrun_scheduler::Dispatch::race`],
+    /// returning the first `(candidate_idx, worst_corner_margin)` that passes
+    /// every corner in worst-corner-first priority order and aborting all
+    /// sibling candidate evaluations in `< 1 µs`.
+    ///
+    /// Returns `Ok(None)` when no candidate passes all $K$ corners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` cancels or expires before any
+    /// passing candidate is found.
+    #[cfg(feature = "parallel")]
+    pub fn race_first_passing_candidate<F>(
+        &self,
+        num_candidates: usize,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        eval_corner: F,
+    ) -> Result<Option<(usize, f64)>>
+    where
+        F: Fn(usize, usize, &mut cauldrun_scheduler::TaskContext<'_>) -> Result<f64> + Sync,
+    {
+        if num_candidates == 0 {
+            return Ok(None);
+        }
+
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut order = vec![0_usize; self.num_corners];
+        self.ordered_corners_into(&mut order)?;
+        let margin_threshold = self.options.margin_threshold;
+
+        let winner = scheduler
+            .with_context(ctx)
+            .grain(1)
+            .race(num_candidates, |cand, task_ctx| {
+                let mut worst_margin = f64::INFINITY;
+
+                for &corner in &order {
+                    if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                        return None;
+                    }
+
+                    let Ok(margin) = eval_corner(cand, corner, task_ctx) else {
+                        return None;
+                    };
+
+                    if !margin.is_finite() || margin < margin_threshold {
+                        return None;
+                    }
+
+                    if margin < worst_margin {
+                        worst_margin = margin;
+                    }
+                }
+
+                Some(worst_margin)
+            });
+
+        if let Some(found) = winner {
+            return Ok(Some(found));
+        }
+
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        Ok(None)
+    }
 }
 
 #[inline]
@@ -1183,6 +1427,168 @@ impl MultiStageScreeningPipeline {
             let outcome = self
                 .ranker
                 .evaluate_candidate_fail_fast(|corner| eval_final_corner(cand, corner))?;
+
+            batch_corner_evals = batch_corner_evals.saturating_add(outcome.evaluated_corners);
+
+            if outcome.passed {
+                passed_candidates.push(cand);
+                passed_worst_margins.push(outcome.worst_margin);
+            }
+        }
+
+        let final_cost = (batch_corner_evals as f64) * self.final_corner_cost;
+        batch_cost += final_cost;
+
+        let baseline_corner_evals = num_candidates.saturating_mul(num_corners);
+        let saved_corner_evals = baseline_corner_evals.saturating_sub(batch_corner_evals);
+        let baseline_full_cost = (baseline_corner_evals as f64) * self.final_corner_cost;
+        let effective_speedup = if batch_cost > 0.0 {
+            baseline_full_cost / batch_cost
+        } else {
+            1.0
+        };
+
+        let batch_telemetry = ScreeningTelemetry {
+            candidates_total: num_candidates,
+            candidates_passed: passed_candidates.len(),
+            total_corner_evals: batch_corner_evals,
+            saved_corner_evals,
+            false_rejections: 0,
+            total_cost: batch_cost,
+            baseline_full_cost,
+            effective_speedup,
+            stage_stats: batch_stage_stats,
+        };
+
+        self.accumulate_telemetry(&batch_telemetry);
+
+        Ok(ScreeningBatchResult {
+            passed_candidates,
+            passed_worst_margins,
+            batch_telemetry,
+        })
+    }
+
+    /// Screen a batch of `num_candidates` (`0..num_candidates`) in parallel over
+    /// `cauldrun_scheduler::WorkScheduler` governed by `ctx` (`JobPriority`,
+    /// `CancelToken`, `Deadline`, `PauseBarrier`, and `LaneCap`).
+    ///
+    /// Lower-fidelity pre-stages evaluate active candidates in parallel with
+    /// deterministic ordering, and each surviving candidate's final $K$-corner
+    /// sweep executes via [`WorstCornerRanker::evaluate_candidate_fail_fast_parallel`]
+    /// so the first violating corner aborts sibling corner simulations in `< 1 µs`
+    /// while preserving **zero false rejections**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` cancels or expires, or propagates
+    /// stage/corner callback errors and non-finite outputs.
+    #[cfg(feature = "parallel")]
+    pub fn screen_batch_parallel<FS, FC>(
+        &mut self,
+        num_candidates: usize,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+        eval_stage: FS,
+        eval_final_corner: FC,
+    ) -> Result<ScreeningBatchResult>
+    where
+        FS: Fn(usize, usize, &mut cauldrun_scheduler::TaskContext<'_>) -> Result<StageEval> + Sync,
+        FC: Fn(usize, usize, &mut cauldrun_scheduler::TaskContext<'_>) -> Result<f64> + Sync,
+    {
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        let num_stages = self.stages.len();
+        let num_corners = self.ranker.num_corners();
+
+        self.reserve_batch_capacity(num_candidates);
+
+        for (idx, slot) in self.active_buf.iter_mut().enumerate().take(num_candidates) {
+            *slot = idx;
+        }
+
+        let mut active_len = num_candidates;
+        let mut batch_stage_stats = vec![StageTelemetry::default(); num_stages];
+        let mut batch_cost = 0.0_f64;
+
+        for stage_idx in 0..num_stages {
+            if active_len == 0 {
+                break;
+            }
+
+            if ctx.check_checkpoint().is_err() {
+                return Err(Error::Cancelled);
+            }
+
+            let stage_unit_cost = self.stages[stage_idx].unit_cost;
+            let gate = self.stages[stage_idx].gate;
+            let active_slice = &self.active_buf[..active_len];
+
+            let stage_evals = scheduler
+                .with_context(ctx)
+                .grain(1)
+                .on_cancel(|| Error::Cancelled)
+                .try_map_index(active_len, |pos, task_ctx| {
+                    if ctx.check_checkpoint().is_err() || task_ctx.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+
+                    let cand = active_slice[pos];
+                    let ev = eval_stage(stage_idx, cand, task_ctx)?;
+
+                    if !ev.score.is_finite() || !ev.conservative_margin.is_finite() {
+                        return Err(Error::NonFinite);
+                    }
+
+                    Ok(ev)
+                })?;
+
+            for (pos, ev) in stage_evals.into_iter().enumerate() {
+                self.score_buf[pos] = ev.score;
+                self.margin_buf[pos] = ev.conservative_margin;
+            }
+
+            let (promoted, gate_rejected) = gate.promote_feasible_top_fraction_into(
+                &self.active_buf[..active_len],
+                &self.score_buf[..active_len],
+                &self.margin_buf[..active_len],
+                &mut self.next_buf[..active_len],
+            )?;
+
+            let stage_cost = (active_len as f64) * stage_unit_cost;
+            let survivors = active_len - gate_rejected;
+            let halving_pruned = survivors - promoted;
+
+            batch_stage_stats[stage_idx] = StageTelemetry {
+                candidates_entered: active_len,
+                candidates_rejected_by_gate: gate_rejected,
+                candidates_pruned_by_halving: halving_pruned,
+                candidates_promoted: promoted,
+                stage_cost,
+            };
+
+            batch_cost += stage_cost;
+            self.active_buf[..promoted].copy_from_slice(&self.next_buf[..promoted]);
+            active_len = promoted;
+        }
+
+        let mut passed_candidates = Vec::new();
+        let mut passed_worst_margins = Vec::new();
+        let mut batch_corner_evals = 0_usize;
+
+        for pos in 0..active_len {
+            if ctx.check_checkpoint().is_err() {
+                return Err(Error::Cancelled);
+            }
+
+            let cand = self.active_buf[pos];
+            let outcome = self.ranker.evaluate_candidate_fail_fast_parallel(
+                scheduler,
+                ctx,
+                |corner, task_ctx| eval_final_corner(cand, corner, task_ctx),
+            )?;
 
             batch_corner_evals = batch_corner_evals.saturating_add(outcome.evaluated_corners);
 

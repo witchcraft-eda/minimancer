@@ -416,6 +416,39 @@ impl NystromGp {
         fit_core(points, values, kernel, noise_variance, options, exec)
     }
 
+    /// Fit a [`NystromGp`] in parallel across `cauldrun_scheduler::WorkScheduler`
+    /// inside an inherited [`cauldrun_scheduler::ExecutionContext`], propagating
+    /// its `JobPriority`, `CancelToken`, `Deadline`, `PauseBarrier`, and `LaneCap`
+    /// straight into `gemmstone-lowrank`'s [`Executor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cancelled`] if `ctx` is already cancelled or expired, or
+    /// rejects empty/mismatched inputs, non-positive noise variance, or invalid options.
+    #[cfg(feature = "parallel")]
+    pub fn fit_parallel_with_context(
+        points: &[&[f64]],
+        values: &[f64],
+        kernel: GpKernel,
+        noise_variance: f64,
+        options: NystromGpOptions,
+        scheduler: &cauldrun_scheduler::WorkScheduler,
+        ctx: &alloc::sync::Arc<cauldrun_scheduler::ExecutionContext>,
+    ) -> Result<Self> {
+        if ctx.check_checkpoint().is_err() {
+            return Err(Error::Cancelled);
+        }
+
+        cauldrun_scheduler::with_execution_context(ctx, || {
+            let exec = match ctx.priority() {
+                cauldrun_core::JobPriority::Interactive => scheduler.fast_executor(),
+                cauldrun_core::JobPriority::Batch => scheduler.efficiency_executor(),
+            };
+
+            fit_core(points, values, kernel, noise_variance, options, exec)
+        })
+    }
+
     /// Borrow the underlying published `gemmstone-lowrank 0.5.0` [`NystromPcg`]
     /// solver when constructed via [`NystromSketchKind::Randomized`].
     #[inline]

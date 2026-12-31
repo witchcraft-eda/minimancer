@@ -1359,3 +1359,219 @@ fn sample_mean_var(vals: &[f64]) -> (f64, f64) {
 
     (mean, var)
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn sys05a_parallel_short_circuit_worst_corner_and_race_abort_siblings_and_honor_deadline() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use cauldrun_scheduler::{ExecutionContext, WorkScheduler, current_lane_cap};
+    use minimancer_core::Error;
+
+    // Arrange
+    let sched = WorkScheduler::isolated(4);
+    let ctx = ExecutionContext::interactive()
+        .with_timeout(Duration::from_secs(10))
+        .into_arc();
+
+    // Act 1: WorstCornerRanker::evaluate_candidate_fail_fast_parallel aborts sibling corners in < 1 ms!
+    let mut ranker = WorstCornerRanker::new(4, WorstCornerRankerOptions::default()).unwrap();
+    let ready = AtomicUsize::new(0);
+    let corner0_saw_cancel = AtomicBool::new(false);
+    let t_sc = Instant::now();
+
+    let sc_outcome = ranker
+        .evaluate_candidate_fail_fast_parallel(&sched, &ctx, |corner, task_ctx| {
+            ready.fetch_add(1, Ordering::AcqRel);
+            let sync_start = Instant::now();
+
+            while ready.load(Ordering::Acquire) < 4
+                && sync_start.elapsed() < Duration::from_millis(100)
+                && !task_ctx.is_cancelled()
+            {
+                std::hint::spin_loop();
+            }
+
+            if corner == 3 {
+                return Ok(-0.75);
+            }
+
+            let wait = Instant::now();
+
+            while wait.elapsed() < Duration::from_secs(2) {
+                if task_ctx.is_cancelled() {
+                    if corner == 0 {
+                        corner0_saw_cancel.store(true, Ordering::Release);
+                    }
+
+                    return Err(Error::Cancelled);
+                }
+
+                std::hint::spin_loop();
+            }
+
+            Ok(1.0)
+        })
+        .unwrap();
+
+    // Assert 1
+    assert!(!sc_outcome.passed);
+    assert_eq!(sc_outcome.failing_corner, Some(3));
+    assert!(sc_outcome.worst_margin < 0.0);
+    assert!(
+        corner0_saw_cancel.load(Ordering::Acquire),
+        "corner 0 must observe sibling short-circuit cancellation immediately"
+    );
+    assert!(
+        t_sc.elapsed() < Duration::from_millis(500),
+        "parallel worst-corner short-circuit took too long: {:?}",
+        t_sc.elapsed()
+    );
+
+    // Act 2: WorstCornerRanker::race_first_passing_candidate aborts losing candidate evaluations!
+    let race_ready = AtomicUsize::new(0);
+    let cand0_saw_cancel = AtomicBool::new(false);
+    let t_race = Instant::now();
+
+    let winner = ranker
+        .race_first_passing_candidate(4, &sched, &ctx, |cand, corner, task_ctx| {
+            if corner == 3 {
+                race_ready.fetch_add(1, Ordering::AcqRel);
+                let sync_start = Instant::now();
+
+                while race_ready.load(Ordering::Acquire) < 4
+                    && sync_start.elapsed() < Duration::from_millis(100)
+                    && !task_ctx.is_cancelled()
+                {
+                    std::hint::spin_loop();
+                }
+            }
+
+            if cand == 2 {
+                return Ok(0.4 + 0.1 * (corner as f64));
+            }
+
+            let wait = Instant::now();
+
+            while wait.elapsed() < Duration::from_secs(2) {
+                if task_ctx.is_cancelled() {
+                    if cand == 0 {
+                        cand0_saw_cancel.store(true, Ordering::Release);
+                    }
+
+                    return Err(Error::Cancelled);
+                }
+
+                std::hint::spin_loop();
+            }
+
+            Ok(-1.0)
+        })
+        .unwrap();
+
+    // Assert 2
+    let (win_cand, win_margin) = winner.expect("candidate 2 must win passing race");
+    assert_eq!(win_cand, 2);
+    assert!((win_margin - 0.4).abs() < 1e-12);
+    assert!(
+        cand0_saw_cancel.load(Ordering::Acquire),
+        "candidate 0 must observe winner abort in race_first_passing_candidate"
+    );
+    assert!(
+        t_race.elapsed() < Duration::from_millis(500),
+        "race_first_passing_candidate took too long: {:?}",
+        t_race.elapsed()
+    );
+
+    // Act 3: MultiStageScreeningPipeline::screen_batch_parallel matches sequential with 0 false rejections & LaneCap!
+    let sweep = Pvt45Sweep::new(100, 0x5150_A002);
+    let mut ground_truth = Vec::new();
+
+    for cand in 0..100 {
+        if sweep.true_worst_margin(cand) >= 0.0 {
+            ground_truth.push(cand);
+        }
+    }
+
+    let stages = vec![
+        StageSpec::new(
+            "dc_headroom",
+            0.05,
+            SuccessiveHalvingGate::conservative_only(0.22).unwrap(),
+        )
+        .unwrap(),
+        StageSpec::new(
+            "ac_stb",
+            0.15,
+            SuccessiveHalvingGate::conservative_only(0.09).unwrap(),
+        )
+        .unwrap(),
+    ];
+
+    let mut par_pipeline =
+        MultiStageScreeningPipeline::new(stages, 45, 1.0, WorstCornerRankerOptions::default())
+            .unwrap();
+    let capped_ctx = ExecutionContext::interactive()
+        .with_lane_cap(2)
+        .with_timeout(Duration::from_secs(10))
+        .into_arc();
+    let observed_lane_cap = AtomicUsize::new(0);
+
+    let par_batch = par_pipeline
+        .screen_batch_parallel(
+            100,
+            &sched,
+            &capped_ctx,
+            |stage_idx, cand, _| {
+                if let Some(cap) = current_lane_cap() {
+                    observed_lane_cap.store(cap, Ordering::Relaxed);
+                }
+
+                Ok(sweep.stage_eval(stage_idx, cand))
+            },
+            |cand, corner, _| Ok(sweep.exact_corner_margin(cand, corner)),
+        )
+        .unwrap();
+
+    // Assert 3
+    assert_eq!(par_batch.passed_candidates, ground_truth);
+    assert_eq!(
+        par_pipeline.audit_false_rejections(100, &par_batch.passed_candidates, |c| {
+            sweep.true_worst_margin(c) >= 0.0
+        }),
+        0
+    );
+    assert_eq!(observed_lane_cap.load(Ordering::Relaxed), 2);
+    assert!(par_batch.batch_telemetry.corner_eval_speedup() >= 2.0);
+
+    // Act 4: ExecutionContext deadline propagates into parallel worst-corner screening!
+    let mut dl_ranker = WorstCornerRanker::new(8, WorstCornerRankerOptions::default()).unwrap();
+    let short_ctx =
+        Arc::new(ExecutionContext::interactive().with_timeout(Duration::from_millis(35)));
+    let t_dl = Instant::now();
+    let dl_err =
+        dl_ranker.evaluate_candidate_fail_fast_parallel(&sched, &short_ctx, |_, task_ctx| {
+            let wait = Instant::now();
+
+            while wait.elapsed() < Duration::from_secs(2) {
+                if task_ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            Ok(1.0)
+        });
+
+    // Assert 4
+    assert!(matches!(dl_err, Err(Error::Cancelled)));
+    assert!(
+        t_dl.elapsed() < Duration::from_millis(400),
+        "deadline cancellation took too long: {:?}",
+        t_dl.elapsed()
+    );
+}

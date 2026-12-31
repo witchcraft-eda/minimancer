@@ -308,3 +308,49 @@ fn high_sigma_parallel_cauldrun_matches_sync_and_checkpoints_cleanly() {
         }
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn high_sigma_parallel_with_execution_context_propagates_lane_cap_and_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use cauldrun_scheduler::{ExecutionContext, WorkScheduler, current_lane_cap};
+
+    // Arrange
+    let sched = WorkScheduler::isolated(4);
+    let dim = 3_usize;
+    let limit_state = |u: &[f64]| -> f64 { 3.2 - u[0] - 0.25 * u[1] };
+    let opts = HighSigmaOptions {
+        method: HighSigmaMethod::AkMcs,
+        num_initial_points: 10,
+        max_exact_evaluations: 24,
+        pool_size: 4_000,
+        sobol_base_samples: 64,
+        seed: 77,
+        ..HighSigmaOptions::default()
+    };
+
+    let ctx = ExecutionContext::interactive()
+        .with_lane_cap(2)
+        .with_timeout(Duration::from_secs(10))
+        .into_arc();
+    let seen_cap = AtomicUsize::new(0);
+
+    // Act
+    let mut est = ActiveHighSigmaEstimator::new(dim, opts).unwrap();
+    let report = est
+        .estimate_parallel_with_context(&sched, &ctx, 4, |u, _| {
+            if let Some(cap) = current_lane_cap() {
+                seen_cap.store(cap, Ordering::Relaxed);
+            }
+
+            limit_state(u)
+        })
+        .unwrap();
+
+    // Assert
+    assert_eq!(seen_cap.load(Ordering::Relaxed), 2);
+    assert!(report.exact_evaluations >= 10 && report.exact_evaluations <= 24);
+    assert!(report.failure_prob > 0.0 && report.failure_prob < 0.05);
+}
