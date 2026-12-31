@@ -563,6 +563,27 @@ impl RobustMinimaxSolver {
             Err((_, ProbeAbort::Violated { idx, val })) => {
                 let viol_theta = probes[idx].0.clone();
 
+                // Ensure `vertex_only_value` reflects an actual box-vertex baseline even when a
+                // parallel interior probe short-circuited before any vertex lane finished.
+                if !probes[idx].1 && !vertex_only_value.is_finite() {
+                    for (v_idx, (pt, is_vertex)) in probes.iter().enumerate() {
+                        if !*is_vertex || probe_recorded[v_idx].load(Ordering::Acquire) {
+                            continue;
+                        }
+
+                        if let Ok(v_val) = problem.eval(x, pt)
+                            && v_val.is_finite()
+                        {
+                            evaluations += 1;
+
+                            if v_val > vertex_only_value {
+                                vertex_only_value = v_val;
+                                vertex_theta.copy_from_slice(pt);
+                            }
+                        }
+                    }
+                }
+
                 if !vertex_only_value.is_finite() {
                     vertex_only_value = val;
                     vertex_theta.copy_from_slice(&viol_theta);
